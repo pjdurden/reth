@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod bench;
 mod branch_child_idx;
 mod cursor;
 mod node_arena;

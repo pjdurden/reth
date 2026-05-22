@@ -59,6 +59,11 @@ impl NodeArena {
             self.free.capacity() * mem::size_of::<u32>()
     }
 
+    #[cfg(test)]
+    pub(super) const fn slot_size() -> usize {
+        mem::size_of::<ArenaSlot>()
+    }
+
     pub(super) fn insert(&mut self, value: ArenaSparseNode) -> Index {
         self.len += 1;
 
