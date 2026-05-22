@@ -50,6 +50,10 @@ const INTERLEAVED_REVEAL_SEEK_GROUP_SIZE: usize = 16;
 const INTERLEAVED_CHANGED_SEEK_THRESHOLD: usize = 64;
 /// Number of in-flight changed leaf update seeks.
 const INTERLEAVED_CHANGED_SEEK_GROUP_SIZE: usize = 16;
+/// Minimum contiguous removals before trying interleaved no-collapse removal.
+const INTERLEAVED_REMOVAL_SEEK_THRESHOLD: usize = 64;
+/// Number of in-flight removal seeks.
+const INTERLEAVED_REMOVAL_SEEK_GROUP_SIZE: usize = 16;
 /// Number of in-flight read-only leaf value lookups.
 const INTERLEAVED_LEAF_VALUE_LOOKUP_GROUP_SIZE: usize = 8;
 
@@ -384,6 +388,25 @@ impl ArenaSparseSubtrie {
                 continue;
             }
 
+            if matches!(&sorted_updates[idx].2, LeafUpdate::Changed(value) if value.is_empty()) {
+                let start = idx;
+                while idx < sorted_updates.len() &&
+                    matches!(&sorted_updates[idx].2, LeafUpdate::Changed(value) if value.is_empty())
+                {
+                    idx += 1;
+                }
+
+                if idx - start >= INTERLEAVED_REMOVAL_SEEK_THRESHOLD {
+                    self.buffers.cursor.drain(&mut self.arena);
+                    self.update_removed_leaves_interleaved(sorted_updates, start..idx);
+                    self.buffers.cursor.reset(&self.arena, self.root, self.path);
+                } else {
+                    self.update_removed_leaves_scalar(sorted_updates, start..idx);
+                }
+
+                continue;
+            }
+
             if sorted_updates[idx].2.is_touched() {
                 let start = idx;
                 while idx < sorted_updates.len() && sorted_updates[idx].2.is_touched() {
@@ -595,6 +618,156 @@ impl ArenaSparseSubtrie {
                 self.update_changed_leaf_scalar(sorted_updates, update_idx);
             }
         }
+        self.buffers.cursor.drain(&mut self.arena);
+    }
+
+    /// Processes a contiguous run of removals with the reusable cursor.
+    fn update_removed_leaves_scalar(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) {
+        for update_idx in range {
+            self.update_removed_leaf_scalar(sorted_updates, update_idx);
+        }
+    }
+
+    fn update_removed_leaf_scalar(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        update_idx: usize,
+    ) {
+        let (key, ref full_path, _) = sorted_updates[update_idx];
+        let find_result = self.buffers.cursor.seek(&mut self.arena, full_path);
+
+        if matches!(find_result, SeekResult::Blinded) {
+            let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
+            self.required_proofs.push((
+                update_idx,
+                ArenaRequiredProof { key, min_len: (logical_len as u8 + 1).min(64) },
+            ));
+            return;
+        }
+
+        let (result, deltas) = ArenaParallelSparseTrie::remove_leaf(
+            &mut self.arena,
+            &mut self.buffers.cursor,
+            &mut self.root,
+            key,
+            full_path,
+            find_result,
+            &mut self.buffers.updates,
+        );
+        self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
+        self.num_dirty_leaves =
+            (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
+
+        if let RemoveLeafResult::NeedsProof { key, proof_key, min_len } = result {
+            self.required_proofs.push((update_idx, ArenaRequiredProof { key: proof_key, min_len }));
+            self.required_proofs.push((update_idx, ArenaRequiredProof { key, min_len }));
+        }
+    }
+
+    fn update_removed_leaves_interleaved(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) {
+        let Some(targets) = self.find_removable_leaves_interleaved(sorted_updates, range.clone())
+        else {
+            self.update_removed_leaves_scalar_with_reset(sorted_updates, range);
+            return;
+        };
+
+        let mut removals_by_parent = HashMap::<Index, usize>::default();
+        for target in &targets {
+            *removals_by_parent.entry(target.parent_idx).or_default() += 1;
+        }
+
+        if removals_by_parent.iter().any(|(parent_idx, removals)| {
+            let ArenaSparseNode::Branch(branch) = &self.arena[*parent_idx] else {
+                return true;
+            };
+            branch.state_mask.count_bits() as usize <= *removals + 1
+        }) {
+            self.update_removed_leaves_scalar_with_reset(sorted_updates, range);
+            return;
+        }
+
+        for target in targets {
+            let removed_was_dirty = matches!(
+                self.arena[target.leaf_idx].state_ref(),
+                Some(ArenaSparseNodeState::Dirty)
+            );
+
+            self.arena.remove(target.leaf_idx).expect("removal target must exist");
+            self.arena[target.parent_idx].branch_mut().remove_child(target.child_nibble);
+
+            for ancestor in target.ancestors {
+                let state = self.arena[ancestor].state_ref().unwrap().to_dirty();
+                *self.arena[ancestor].state_mut() = state;
+            }
+
+            self.num_leaves -= 1;
+            self.num_dirty_leaves -= removed_was_dirty as u64;
+        }
+    }
+
+    fn find_removable_leaves_interleaved(
+        &self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) -> Option<Vec<RemovalSeekTarget>> {
+        let range_start = range.start;
+        let range_end = range.end;
+        let mut next = range_start;
+        let mut active = 0usize;
+        let mut slots = Vec::with_capacity(INTERLEAVED_REMOVAL_SEEK_GROUP_SIZE);
+        let mut targets = Vec::with_capacity(range_end - range_start);
+
+        for _ in 0..INTERLEAVED_REMOVAL_SEEK_GROUP_SIZE {
+            let slot = (next < range_end).then(|| {
+                let (_, full_path, _) = &sorted_updates[next];
+                let task = RemovalSeekTask::new(*full_path, self.root, self.path.len());
+                next += 1;
+                task
+            });
+            if slot.is_some() {
+                active += 1;
+            }
+            slots.push(slot);
+        }
+
+        while active > 0 {
+            for slot in &mut slots {
+                let Some(task) = slot.as_mut() else { continue };
+                match task.step(&self.arena) {
+                    RemovalSeekResult::Pending => continue,
+                    RemovalSeekResult::Target(target) => targets.push(target),
+                    RemovalSeekResult::Fallback => return None,
+                }
+
+                if next < range_end {
+                    let (_, full_path, _) = &sorted_updates[next];
+                    *slot = Some(RemovalSeekTask::new(*full_path, self.root, self.path.len()));
+                    next += 1;
+                } else {
+                    *slot = None;
+                    active -= 1;
+                }
+            }
+        }
+
+        (targets.len() == range_end - range_start).then_some(targets)
+    }
+
+    fn update_removed_leaves_scalar_with_reset(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) {
+        self.buffers.cursor.reset(&self.arena, self.root, self.path);
+        self.update_removed_leaves_scalar(sorted_updates, range);
         self.buffers.cursor.drain(&mut self.arena);
     }
 
@@ -973,6 +1146,21 @@ struct RevealSeekTarget {
 }
 
 #[derive(Debug)]
+enum RemovalSeekResult {
+    Pending,
+    Target(RemovalSeekTarget),
+    Fallback,
+}
+
+#[derive(Debug, Clone)]
+struct RemovalSeekTarget {
+    parent_idx: Index,
+    leaf_idx: Index,
+    child_nibble: u8,
+    ancestors: SmallVec<[Index; 8]>,
+}
+
+#[derive(Debug)]
 enum ChangedSeekResult {
     Pending,
     Leaf { leaf_idx: Index, ancestors: SmallVec<[Index; 8]> },
@@ -1153,6 +1341,99 @@ impl ChangedSeekTask {
                                     path_offset: logical_end + 1,
                                 };
                                 return ChangedSeekResult::Pending;
+                            }
+                        }
+                    }
+                },
+                InterleavedSeekPhase::UsePrefetched { child, path_offset } => {
+                    self.current = child;
+                    self.path_offset = path_offset;
+                    self.phase = InterleavedSeekPhase::LoadCurrent;
+                }
+            }
+        }
+    }
+}
+
+/// A removal seek that only succeeds for existing leaves with a revealed parent branch.
+#[derive(Debug, Clone)]
+struct RemovalSeekTask {
+    full_path: Nibbles,
+    current: Index,
+    path_offset: usize,
+    phase: InterleavedSeekPhase,
+    ancestors: SmallVec<[Index; 8]>,
+    last_child_nibble: Option<u8>,
+}
+
+impl RemovalSeekTask {
+    fn new(full_path: Nibbles, current: Index, path_offset: usize) -> Self {
+        Self {
+            full_path,
+            current,
+            path_offset,
+            phase: InterleavedSeekPhase::LoadCurrent,
+            ancestors: SmallVec::new(),
+            last_child_nibble: None,
+        }
+    }
+
+    fn step(&mut self, arena: &NodeArena) -> RemovalSeekResult {
+        loop {
+            match self.phase {
+                InterleavedSeekPhase::LoadCurrent => match &arena[self.current] {
+                    ArenaSparseNode::EmptyRoot |
+                    ArenaSparseNode::Subtrie(_) |
+                    ArenaSparseNode::TakenSubtrie => return RemovalSeekResult::Fallback,
+                    ArenaSparseNode::Leaf { key, .. } => {
+                        let remaining = self.full_path.slice(self.path_offset..);
+                        if remaining != *key {
+                            return RemovalSeekResult::Fallback;
+                        }
+
+                        let Some(parent_idx) = self.ancestors.last().copied() else {
+                            return RemovalSeekResult::Fallback;
+                        };
+                        let child_nibble = self
+                            .last_child_nibble
+                            .expect("leaf with parent must have child nibble");
+
+                        return RemovalSeekResult::Target(RemovalSeekTarget {
+                            parent_idx,
+                            leaf_idx: self.current,
+                            child_nibble,
+                            ancestors: mem::take(&mut self.ancestors),
+                        });
+                    }
+                    ArenaSparseNode::Branch(branch) => {
+                        let logical_end = self.path_offset + branch.short_key.len();
+                        if self.full_path.len() <= logical_end ||
+                            self.full_path.slice(self.path_offset..logical_end) !=
+                                branch.short_key
+                        {
+                            return RemovalSeekResult::Fallback;
+                        }
+
+                        let child_nibble = self.full_path.get_unchecked(logical_end);
+                        let Some(child_idx) = BranchChildIdx::new(branch.state_mask, child_nibble)
+                        else {
+                            return RemovalSeekResult::Fallback;
+                        };
+
+                        match &branch.children[child_idx] {
+                            ArenaSparseNodeBranchChild::Blinded(_) => {
+                                return RemovalSeekResult::Fallback;
+                            }
+                            ArenaSparseNodeBranchChild::Revealed(child) => {
+                                let child = *child;
+                                self.ancestors.push(self.current);
+                                self.last_child_nibble = Some(child_nibble);
+                                arena.prefetch(child);
+                                self.phase = InterleavedSeekPhase::UsePrefetched {
+                                    child,
+                                    path_offset: logical_end + 1,
+                                };
+                                return RemovalSeekResult::Pending;
                             }
                         }
                     }
@@ -4256,6 +4537,54 @@ mod tests {
             assert_eq!(
                 trie.get_leaf_value(&Nibbles::unpack(*key)).map(Vec::as_slice),
                 Some([(idx + 1) as u8].as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn test_update_removed_leaves_interleaved_no_collapse() {
+        let mut keys = Vec::new();
+        let mut removed_keys = Vec::new();
+        for group in 0..128 {
+            for nibble in 0..16 {
+                let mut bytes = [0u8; 32];
+                bytes[29] = (group >> 8) as u8;
+                bytes[30] = group as u8;
+                bytes[31] = nibble;
+                let key = B256::from(bytes);
+                if nibble == 0 {
+                    removed_keys.push(key);
+                }
+                keys.push(key);
+            }
+        }
+
+        let mut trie = ArenaParallelSparseTrie::default();
+        let mut initial =
+            keys.iter().map(|key| (*key, LeafUpdate::Changed(vec![0x01]))).collect::<B256Map<_>>();
+        trie.update_leaves(&mut initial, |key, min_len| {
+            panic!("unexpected proof request for {key:?} at {min_len}")
+        })
+        .expect("initial updates should succeed");
+        trie.root();
+
+        let mut removals = removed_keys
+            .iter()
+            .map(|key| (*key, LeafUpdate::Changed(Vec::new())))
+            .collect::<B256Map<_>>();
+        trie.update_leaves(&mut removals, |key, min_len| {
+            panic!("unexpected proof request for {key:?} at {min_len}")
+        })
+        .expect("removals should succeed");
+
+        for key in &removed_keys {
+            assert!(trie.get_leaf_value(&Nibbles::unpack(*key)).is_none());
+        }
+
+        for key in keys.iter().filter(|key| !removed_keys.contains(key)) {
+            assert_eq!(
+                trie.get_leaf_value(&Nibbles::unpack(*key)).map(Vec::as_slice),
+                Some(&[0x01][..])
             );
         }
     }
