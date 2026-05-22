@@ -577,11 +577,8 @@ impl ArenaSparseSubtrie {
                 let Some(task) = slot.as_mut() else { continue };
                 match task.step(&self.arena) {
                     RevealSeekResult::Pending => continue,
-                    RevealSeekResult::Done(target) => {
-                        if let Some(target) = target {
-                            targets.push(target);
-                        }
-                    }
+                    RevealSeekResult::Skip => {}
+                    RevealSeekResult::Target(target) => targets.push(target),
                 }
 
                 if let Some(node) = nodes.get(next) {
@@ -595,7 +592,7 @@ impl ArenaSparseSubtrie {
         }
 
         self.arena.reserve(targets.len());
-        let mut revealed = vec![false; nodes.len()];
+        let mut applied = vec![false; nodes.len()];
         for target in targets {
             if let Some(child_idx) = ArenaParallelSparseTrie::reveal_node_at_child(
                 &mut self.arena,
@@ -606,17 +603,17 @@ impl ArenaSparseSubtrie {
                 if matches!(self.arena[child_idx], ArenaSparseNode::Leaf { .. }) {
                     self.num_leaves += 1;
                 }
-                revealed[target.target_idx] = true;
+                applied[target.target_idx] = true;
             }
         }
 
-        if revealed.iter().all(|revealed| *revealed) {
+        if applied.iter().all(|applied| *applied) {
             return;
         }
 
         self.buffers.cursor.reset(&self.arena, self.root, self.path);
         for (idx, node) in nodes.iter_mut().enumerate() {
-            if revealed[idx] {
+            if applied[idx] {
                 continue;
             }
 
@@ -806,7 +803,8 @@ enum TouchedSeekResult {
 #[derive(Debug, Clone, Copy)]
 enum RevealSeekResult {
     Pending,
-    Done(Option<RevealSeekTarget>),
+    Skip,
+    Target(RevealSeekTarget),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -856,32 +854,33 @@ impl RevealSeekTask {
                     ArenaSparseNode::EmptyRoot |
                     ArenaSparseNode::Leaf { .. } |
                     ArenaSparseNode::Subtrie(_) |
-                    ArenaSparseNode::TakenSubtrie => return RevealSeekResult::Done(None),
+                    ArenaSparseNode::TakenSubtrie => return RevealSeekResult::Skip,
                     ArenaSparseNode::Branch(branch) => {
                         let logical_end = self.path_offset + branch.short_key.len();
                         if self.full_path.len() <= logical_end ||
                             self.full_path.slice(self.path_offset..logical_end) !=
                                 branch.short_key
                         {
-                            return RevealSeekResult::Done(None);
+                            return RevealSeekResult::Skip;
                         }
 
                         let child_nibble = self.full_path.get_unchecked(logical_end);
                         let Some(child_idx) = BranchChildIdx::new(branch.state_mask, child_nibble)
                         else {
-                            return RevealSeekResult::Done(None);
+                            return RevealSeekResult::Skip;
                         };
 
                         match &branch.children[child_idx] {
                             ArenaSparseNodeBranchChild::Blinded(_) => {
-                                let target = (self.full_path.len() == logical_end + 1).then_some(
-                                    RevealSeekTarget {
-                                        target_idx: self.target_idx,
-                                        parent_idx: self.current,
-                                        child_idx,
-                                    },
-                                );
-                                return RevealSeekResult::Done(target);
+                                if self.full_path.len() != logical_end + 1 {
+                                    return RevealSeekResult::Skip;
+                                }
+
+                                return RevealSeekResult::Target(RevealSeekTarget {
+                                    target_idx: self.target_idx,
+                                    parent_idx: self.current,
+                                    child_idx,
+                                });
                             }
                             ArenaSparseNodeBranchChild::Revealed(child) => {
                                 let child = *child;
@@ -2658,6 +2657,7 @@ impl ArenaParallelSparseTrie {
         Some(child_idx)
     }
 
+    /// Reveals a proof node at a branch child found by a prior read-only seek.
     fn reveal_node_at_child(
         arena: &mut NodeArena,
         node: &mut ProofTrieNodeV2,
