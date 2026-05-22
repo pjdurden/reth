@@ -478,10 +478,10 @@ impl ArenaSparseSubtrie {
         while active > 0 {
             for slot in &mut slots {
                 let Some(task) = slot.as_mut() else { continue };
-                let Some(proof) = task.step(&self.arena) else { continue };
-
-                if let Some(proof) = proof {
-                    self.required_proofs.push(proof);
+                match task.step(&self.arena) {
+                    TouchedSeekResult::Pending => continue,
+                    TouchedSeekResult::Done => {}
+                    TouchedSeekResult::Proof(proof) => self.required_proofs.push(proof),
                 }
 
                 if next < range.end {
@@ -596,7 +596,7 @@ enum RemoveLeafResult {
 }
 
 /// A proof request generated during leaf updates when a blinded node is encountered.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct ArenaRequiredProof {
     /// The key requiring a proof.
     key: B256,
@@ -604,29 +604,28 @@ struct ArenaRequiredProof {
     min_len: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TouchedSeekResult {
+    Pending,
+    Done,
+    Proof((usize, ArenaRequiredProof)),
+}
+
 /// Phase for one read-only touched-update seek.
 #[derive(Debug, Clone, Copy)]
 enum TouchedSeekPhase {
-    /// Load and inspect the current node.
     LoadCurrent,
-    /// Switch to a child whose arena slot was prefetched by the previous step.
     UsePrefetched { child: Index, path_offset: usize },
 }
 
 /// A read-only sparse trie seek that can yield after issuing a child prefetch.
 #[derive(Debug, Clone, Copy)]
 struct TouchedSeekTask {
-    /// Index of the update in the subtrie's sorted update slice.
     target_idx: usize,
-    /// Full account/storage key for proof requests.
     key: B256,
-    /// Absolute nibble path of the touched leaf.
     full_path: Nibbles,
-    /// Current node in the subtrie's arena.
     current: Index,
-    /// Number of nibbles already consumed from `full_path`.
     path_offset: usize,
-    /// Current execution phase.
     phase: TouchedSeekPhase,
 }
 
@@ -648,39 +647,39 @@ impl TouchedSeekTask {
         }
     }
 
-    fn step(&mut self, arena: &NodeArena) -> Option<Option<(usize, ArenaRequiredProof)>> {
+    fn step(&mut self, arena: &NodeArena) -> TouchedSeekResult {
         loop {
             match self.phase {
                 TouchedSeekPhase::LoadCurrent => match &arena[self.current] {
                     ArenaSparseNode::EmptyRoot |
                     ArenaSparseNode::Leaf { .. } |
                     ArenaSparseNode::Subtrie(_) |
-                    ArenaSparseNode::TakenSubtrie => return Some(None),
+                    ArenaSparseNode::TakenSubtrie => return TouchedSeekResult::Done,
                     ArenaSparseNode::Branch(branch) => {
                         let logical_end = self.path_offset + branch.short_key.len();
                         if self.full_path.len() <= logical_end ||
                             self.full_path.slice(self.path_offset..logical_end) !=
                                 branch.short_key
                         {
-                            return Some(None);
+                            return TouchedSeekResult::Done;
                         }
 
                         let child_nibble = self.full_path.get_unchecked(logical_end);
                         let Some(branch_child_idx) =
                             BranchChildIdx::new(branch.state_mask, child_nibble)
                         else {
-                            return Some(None);
+                            return TouchedSeekResult::Done;
                         };
 
                         match &branch.children[branch_child_idx] {
                             ArenaSparseNodeBranchChild::Blinded(_) => {
-                                return Some(Some((
+                                return TouchedSeekResult::Proof((
                                     self.target_idx,
                                     ArenaRequiredProof {
                                         key: self.key,
                                         min_len: (logical_end as u8 + 1).min(64),
                                     },
-                                )));
+                                ));
                             }
                             ArenaSparseNodeBranchChild::Revealed(child) => {
                                 let child = *child;
@@ -689,7 +688,7 @@ impl TouchedSeekTask {
                                     child,
                                     path_offset: logical_end + 1,
                                 };
-                                return None;
+                                return TouchedSeekResult::Pending;
                             }
                         }
                     }
