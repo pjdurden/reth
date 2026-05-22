@@ -322,19 +322,22 @@ fn env_usize(name: &str, default: usize) -> usize {
     env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
 }
 
+fn bench_items_for_target(default_items: usize, slots_per_item: usize) -> usize {
+    if let Ok(rss_gib) = env::var("RETH_ARENA_AMAC_BENCH_RSS_GIB") {
+        let target_bytes =
+            rss_gib.parse::<usize>().expect("RSS GiB must be a positive integer") << 30;
+        (target_bytes / (slots_per_item * NodeArena::slot_size())).max(1)
+    } else {
+        env_usize("RETH_ARENA_AMAC_BENCH_CHAINS", default_items)
+    }
+}
+
 #[test]
 #[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
 fn bench_interleaved_arena_lookup() {
     let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 16);
     let group_size = env_usize("RETH_ARENA_AMAC_BENCH_GROUP", 64).max(1);
-    let default_chains = 1 << 16;
-    let num_chains = if let Ok(rss_gib) = env::var("RETH_ARENA_AMAC_BENCH_RSS_GIB") {
-        let target_bytes =
-            rss_gib.parse::<usize>().expect("RSS GiB must be a positive integer") << 30;
-        (target_bytes / ((depth + 1) * NodeArena::slot_size())).max(1)
-    } else {
-        env_usize("RETH_ARENA_AMAC_BENCH_CHAINS", default_chains)
-    };
+    let num_chains = bench_items_for_target(1 << 16, depth + 1);
 
     let (arena, lookups) = build_synthetic_lookup_arena(num_chains, depth);
     eprintln!(
@@ -369,14 +372,7 @@ fn bench_interleaved_arena_lookup() {
 #[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
 fn bench_touched_subtrie_update() {
     let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
-    let default_paths = 1 << 16;
-    let num_paths = if let Ok(rss_gib) = env::var("RETH_ARENA_AMAC_BENCH_RSS_GIB") {
-        let target_bytes =
-            rss_gib.parse::<usize>().expect("RSS GiB must be a positive integer") << 30;
-        (target_bytes / (depth * NodeArena::slot_size())).max(1)
-    } else {
-        env_usize("RETH_ARENA_AMAC_BENCH_CHAINS", default_paths)
-    };
+    let num_paths = bench_items_for_target(1 << 16, depth);
 
     let (mut subtrie, updates) = build_synthetic_touched_subtrie(num_paths, depth);
     eprintln!(
