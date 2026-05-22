@@ -291,6 +291,50 @@ fn build_synthetic_reveal_subtrie(
     (subtrie, nodes)
 }
 
+fn build_synthetic_changed_subtrie(
+    num_paths: usize,
+    depth: usize,
+) -> (Box<ArenaSparseSubtrie>, Vec<(B256, Nibbles, LeafUpdate)>) {
+    assert!(depth > 0, "depth must be non-zero");
+
+    let mut paths = Vec::with_capacity(num_paths);
+    for chain in 0..num_paths {
+        let mut path = Nibbles::default();
+        for level in 0..depth {
+            path.push_unchecked(bench_nibble(chain, level));
+        }
+        paths.push(path);
+    }
+    paths.sort_unstable();
+    paths.dedup();
+
+    let mut arena = NodeArena::with_capacity(paths.len().saturating_mul(depth + 1));
+    let root = build_synthetic_layered_root(&mut arena, &paths, depth, |arena| {
+        ArenaSparseNodeBranchChild::Revealed(arena.insert(ArenaSparseNode::Leaf {
+            state: ArenaSparseNodeState::Revealed,
+            value: Vec::new(),
+            key: Nibbles::default(),
+        }))
+    });
+
+    let updates = paths
+        .into_iter()
+        .map(|path| {
+            (
+                ArenaParallelSparseTrie::nibbles_to_padded_b256(&path),
+                path,
+                LeafUpdate::Changed(vec![0x01]),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut subtrie = ArenaSparseSubtrie::new(false);
+    subtrie.arena = arena;
+    subtrie.root = root;
+    subtrie.num_leaves = updates.len() as u64;
+    (subtrie, updates)
+}
+
 fn build_synthetic_value_trie(
     num_paths: usize,
     depth: usize,
@@ -433,6 +477,52 @@ fn bench_interleaved_arena_lookup() {
         "arena_lookup_bench scalar_ns_per_lookup={scalar_ns:.1} \
          interleaved_ns_per_lookup={interleaved_ns:.1} speedup={:.2}x",
         scalar_ns / interleaved_ns
+    );
+}
+
+#[test]
+#[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
+fn bench_changed_subtrie_update() {
+    let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let num_paths = bench_items_for_target(1 << 16, depth + 1);
+
+    let (subtrie, updates) = build_synthetic_changed_subtrie(num_paths, depth);
+    eprintln!(
+        "changed_update_bench updates={} depth={} arena_memory_mib={:.1}",
+        updates.len(),
+        depth,
+        subtrie.arena.memory_size() as f64 / (1024.0 * 1024.0)
+    );
+
+    let mut scalar_subtrie = subtrie.clone();
+    scalar_subtrie.buffers.cursor.reset(
+        &scalar_subtrie.arena,
+        scalar_subtrie.root,
+        scalar_subtrie.path,
+    );
+    let started = Instant::now();
+    scalar_subtrie.update_changed_leaves_scalar(&updates, 0..updates.len());
+    scalar_subtrie.buffers.cursor.drain(&mut scalar_subtrie.arena);
+    let scalar_elapsed = started.elapsed();
+    let scalar_dirty = black_box(scalar_subtrie.num_dirty_leaves);
+
+    let mut interleaved_subtrie = subtrie;
+    let started = Instant::now();
+    interleaved_subtrie.update_changed_leaves_interleaved(&updates, 0..updates.len());
+    let interleaved_elapsed = started.elapsed();
+    let interleaved_dirty = black_box(interleaved_subtrie.num_dirty_leaves);
+
+    assert_eq!(scalar_dirty, interleaved_dirty);
+    assert_eq!(scalar_subtrie.num_leaves, interleaved_subtrie.num_leaves);
+
+    let updates = updates.len() as f64;
+    let scalar_ns = scalar_elapsed.as_nanos() as f64 / updates;
+    let interleaved_ns = interleaved_elapsed.as_nanos() as f64 / updates;
+    eprintln!(
+        "changed_update_bench scalar_ns_per_update={scalar_ns:.1} \
+         interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x dirty={}",
+        scalar_ns / interleaved_ns,
+        interleaved_dirty
     );
 }
 

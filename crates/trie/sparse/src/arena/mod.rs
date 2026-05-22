@@ -46,6 +46,10 @@ const INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE: usize = 8;
 const INTERLEAVED_REVEAL_SEEK_THRESHOLD: usize = 64;
 /// Number of in-flight read-only reveal seeks.
 const INTERLEAVED_REVEAL_SEEK_GROUP_SIZE: usize = 16;
+/// Minimum contiguous non-empty changed updates before using interleaved leaf update seeks.
+const INTERLEAVED_CHANGED_SEEK_THRESHOLD: usize = 64;
+/// Number of in-flight changed leaf update seeks.
+const INTERLEAVED_CHANGED_SEEK_GROUP_SIZE: usize = 16;
 /// Number of in-flight read-only leaf value lookups.
 const INTERLEAVED_LEAF_VALUE_LOOKUP_GROUP_SIZE: usize = 8;
 
@@ -361,6 +365,25 @@ impl ArenaSparseSubtrie {
 
         let mut idx = 0;
         while idx < sorted_updates.len() {
+            if matches!(&sorted_updates[idx].2, LeafUpdate::Changed(value) if !value.is_empty()) {
+                let start = idx;
+                while idx < sorted_updates.len() &&
+                    matches!(&sorted_updates[idx].2, LeafUpdate::Changed(value) if !value.is_empty())
+                {
+                    idx += 1;
+                }
+
+                if idx - start >= INTERLEAVED_CHANGED_SEEK_THRESHOLD {
+                    self.buffers.cursor.drain(&mut self.arena);
+                    self.update_changed_leaves_interleaved(sorted_updates, start..idx);
+                    self.buffers.cursor.reset(&self.arena, self.root, self.path);
+                } else {
+                    self.update_changed_leaves_scalar(sorted_updates, start..idx);
+                }
+
+                continue;
+            }
+
             if sorted_updates[idx].2.is_touched() {
                 let start = idx;
                 while idx < sorted_updates.len() && sorted_updates[idx].2.is_touched() {
@@ -438,6 +461,139 @@ impl ArenaSparseSubtrie {
 
         #[cfg(debug_assertions)]
         self.debug_assert_counters();
+    }
+
+    /// Processes a contiguous run of non-empty changed updates with the reusable cursor.
+    fn update_changed_leaves_scalar(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) {
+        for update_idx in range {
+            self.update_changed_leaf_scalar(sorted_updates, update_idx);
+        }
+    }
+
+    fn update_changed_leaf_scalar(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        update_idx: usize,
+    ) {
+        let (key, ref full_path, ref update) = sorted_updates[update_idx];
+        let find_result = self.buffers.cursor.seek(&mut self.arena, full_path);
+
+        if matches!(find_result, SeekResult::Blinded) {
+            let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
+            self.required_proofs.push((
+                update_idx,
+                ArenaRequiredProof { key, min_len: (logical_len as u8 + 1).min(64) },
+            ));
+            return;
+        }
+
+        let LeafUpdate::Changed(value) = update else {
+            unreachable!("update_changed_leaf_scalar called for non-changed update")
+        };
+        debug_assert!(!value.is_empty());
+
+        let (_result, deltas) = ArenaParallelSparseTrie::upsert_leaf(
+            &mut self.arena,
+            &mut self.buffers.cursor,
+            &mut self.root,
+            full_path,
+            value,
+            find_result,
+        );
+        self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
+        self.num_dirty_leaves =
+            (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
+    }
+
+    fn update_changed_leaves_interleaved(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) {
+        let mut next = range.start;
+        let mut active = 0usize;
+        let mut slots = Vec::with_capacity(INTERLEAVED_CHANGED_SEEK_GROUP_SIZE);
+        let mut handled = vec![false; sorted_updates.len()];
+
+        for _ in 0..INTERLEAVED_CHANGED_SEEK_GROUP_SIZE {
+            let slot = (next < range.end).then(|| {
+                let (key, full_path, _) = &sorted_updates[next];
+                let task = ChangedSeekTask::new(next, *key, *full_path, self.root, self.path.len());
+                next += 1;
+                task
+            });
+            if slot.is_some() {
+                active += 1;
+            }
+            slots.push(slot);
+        }
+
+        while active > 0 {
+            for slot in &mut slots {
+                let Some(task) = slot.as_mut() else { continue };
+                match task.step(&self.arena) {
+                    ChangedSeekResult::Pending => continue,
+                    ChangedSeekResult::Proof(proof) => {
+                        self.required_proofs.push(proof);
+                        handled[task.target_idx] = true;
+                    }
+                    ChangedSeekResult::Fallback => {}
+                    ChangedSeekResult::Leaf { leaf_idx, ancestors } => {
+                        let LeafUpdate::Changed(value) = &sorted_updates[task.target_idx].2 else {
+                            unreachable!("changed seek task created for non-changed update")
+                        };
+                        let ArenaSparseNode::Leaf { value: leaf_value, state, .. } =
+                            &mut self.arena[leaf_idx]
+                        else {
+                            unreachable!("changed seek found non-leaf node")
+                        };
+                        leaf_value.clear();
+                        leaf_value.extend_from_slice(value);
+                        let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
+                        *state = ArenaSparseNodeState::Dirty;
+
+                        for ancestor in ancestors {
+                            let state = self.arena[ancestor].state_ref().unwrap().to_dirty();
+                            *self.arena[ancestor].state_mut() = state;
+                        }
+
+                        self.num_dirty_leaves += was_clean as u64;
+                        handled[task.target_idx] = true;
+                    }
+                }
+
+                if next < range.end {
+                    let (key, full_path, _) = &sorted_updates[next];
+                    *slot = Some(ChangedSeekTask::new(
+                        next,
+                        *key,
+                        *full_path,
+                        self.root,
+                        self.path.len(),
+                    ));
+                    next += 1;
+                } else {
+                    *slot = None;
+                    active -= 1;
+                }
+            }
+        }
+
+        if handled[range.clone()].iter().all(|handled| *handled) {
+            return;
+        }
+
+        self.buffers.cursor.reset(&self.arena, self.root, self.path);
+        for update_idx in range {
+            if !handled[update_idx] {
+                self.update_changed_leaf_scalar(sorted_updates, update_idx);
+            }
+        }
+        self.buffers.cursor.drain(&mut self.arena);
     }
 
     /// Processes a contiguous run of touched updates with the reusable cursor.
@@ -814,6 +970,14 @@ struct RevealSeekTarget {
     child_idx: BranchChildIdx,
 }
 
+#[derive(Debug)]
+enum ChangedSeekResult {
+    Pending,
+    Leaf { leaf_idx: Index, ancestors: SmallVec<[Index; 8]> },
+    Proof((usize, ArenaRequiredProof)),
+    Fallback,
+}
+
 /// Phase for one interleaved read-only trie seek.
 #[derive(Debug, Clone, Copy)]
 enum InterleavedSeekPhase {
@@ -890,6 +1054,103 @@ impl RevealSeekTask {
                                     path_offset: logical_end + 1,
                                 };
                                 return RevealSeekResult::Pending;
+                            }
+                        }
+                    }
+                },
+                InterleavedSeekPhase::UsePrefetched { child, path_offset } => {
+                    self.current = child;
+                    self.path_offset = path_offset;
+                    self.phase = InterleavedSeekPhase::LoadCurrent;
+                }
+            }
+        }
+    }
+}
+
+/// A changed-update seek that can update an existing revealed leaf without structural mutation.
+#[derive(Debug, Clone)]
+struct ChangedSeekTask {
+    target_idx: usize,
+    key: B256,
+    full_path: Nibbles,
+    current: Index,
+    path_offset: usize,
+    phase: InterleavedSeekPhase,
+    ancestors: SmallVec<[Index; 8]>,
+}
+
+impl ChangedSeekTask {
+    fn new(
+        target_idx: usize,
+        key: B256,
+        full_path: Nibbles,
+        current: Index,
+        path_offset: usize,
+    ) -> Self {
+        Self {
+            target_idx,
+            key,
+            full_path,
+            current,
+            path_offset,
+            phase: InterleavedSeekPhase::LoadCurrent,
+            ancestors: SmallVec::new(),
+        }
+    }
+
+    fn step(&mut self, arena: &NodeArena) -> ChangedSeekResult {
+        loop {
+            match self.phase {
+                InterleavedSeekPhase::LoadCurrent => match &arena[self.current] {
+                    ArenaSparseNode::EmptyRoot |
+                    ArenaSparseNode::Subtrie(_) |
+                    ArenaSparseNode::TakenSubtrie => return ChangedSeekResult::Fallback,
+                    ArenaSparseNode::Leaf { key, .. } => {
+                        let remaining = self.full_path.slice(self.path_offset..);
+                        return if remaining == *key {
+                            ChangedSeekResult::Leaf {
+                                leaf_idx: self.current,
+                                ancestors: mem::take(&mut self.ancestors),
+                            }
+                        } else {
+                            ChangedSeekResult::Fallback
+                        };
+                    }
+                    ArenaSparseNode::Branch(branch) => {
+                        let logical_end = self.path_offset + branch.short_key.len();
+                        if self.full_path.len() <= logical_end ||
+                            self.full_path.slice(self.path_offset..logical_end) !=
+                                branch.short_key
+                        {
+                            return ChangedSeekResult::Fallback;
+                        }
+
+                        let child_nibble = self.full_path.get_unchecked(logical_end);
+                        let Some(child_idx) = BranchChildIdx::new(branch.state_mask, child_nibble)
+                        else {
+                            return ChangedSeekResult::Fallback;
+                        };
+
+                        match &branch.children[child_idx] {
+                            ArenaSparseNodeBranchChild::Blinded(_) => {
+                                return ChangedSeekResult::Proof((
+                                    self.target_idx,
+                                    ArenaRequiredProof {
+                                        key: self.key,
+                                        min_len: (logical_end as u8 + 1).min(64),
+                                    },
+                                ));
+                            }
+                            ArenaSparseNodeBranchChild::Revealed(child) => {
+                                let child = *child;
+                                self.ancestors.push(self.current);
+                                arena.prefetch(child);
+                                self.phase = InterleavedSeekPhase::UsePrefetched {
+                                    child,
+                                    path_offset: logical_end + 1,
+                                };
+                                return ChangedSeekResult::Pending;
                             }
                         }
                     }
@@ -3952,6 +4213,47 @@ mod tests {
                     &path,
                     interleaved_subtrie.path.len(),
                 ),
+            );
+        }
+    }
+
+    #[test]
+    fn test_update_changed_leaves_interleaved_existing_leaves() {
+        let keys = (0..128)
+            .map(|idx| {
+                let mut bytes = [0u8; 32];
+                bytes[30] = (idx >> 8) as u8;
+                bytes[31] = idx as u8;
+                B256::from(bytes)
+            })
+            .collect::<Vec<_>>();
+
+        let mut trie = ArenaParallelSparseTrie::default();
+        let mut initial = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| (*key, LeafUpdate::Changed(vec![idx as u8])))
+            .collect::<B256Map<_>>();
+        trie.update_leaves(&mut initial, |key, min_len| {
+            panic!("unexpected proof request for {key:?} at {min_len}")
+        })
+        .expect("initial updates should succeed");
+        trie.root();
+
+        let mut updates = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| (*key, LeafUpdate::Changed(vec![(idx + 1) as u8])))
+            .collect::<B256Map<_>>();
+        trie.update_leaves(&mut updates, |key, min_len| {
+            panic!("unexpected proof request for {key:?} at {min_len}")
+        })
+        .expect("changed updates should succeed");
+
+        for (idx, key) in keys.iter().enumerate() {
+            assert_eq!(
+                trie.get_leaf_value(&Nibbles::unpack(*key)).map(Vec::as_slice),
+                Some([(idx + 1) as u8].as_slice())
             );
         }
     }
