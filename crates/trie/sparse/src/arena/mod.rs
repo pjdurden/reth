@@ -514,13 +514,15 @@ impl ArenaSparseSubtrie {
         sorted_updates: &[(B256, Nibbles, LeafUpdate)],
         range: core::ops::Range<usize>,
     ) {
-        let mut next = range.start;
+        let range_start = range.start;
+        let range_end = range.end;
+        let mut next = range_start;
         let mut active = 0usize;
         let mut slots = Vec::with_capacity(INTERLEAVED_CHANGED_SEEK_GROUP_SIZE);
-        let mut handled = vec![false; sorted_updates.len()];
+        let mut handled = vec![false; range_end - range_start];
 
         for _ in 0..INTERLEAVED_CHANGED_SEEK_GROUP_SIZE {
-            let slot = (next < range.end).then(|| {
+            let slot = (next < range_end).then(|| {
                 let (key, full_path, _) = &sorted_updates[next];
                 let task = ChangedSeekTask::new(next, *key, *full_path, self.root, self.path.len());
                 next += 1;
@@ -539,7 +541,7 @@ impl ArenaSparseSubtrie {
                     ChangedSeekResult::Pending => continue,
                     ChangedSeekResult::Proof(proof) => {
                         self.required_proofs.push(proof);
-                        handled[task.target_idx] = true;
+                        handled[task.target_idx - range_start] = true;
                     }
                     ChangedSeekResult::Fallback => {}
                     ChangedSeekResult::Leaf { leaf_idx, ancestors } => {
@@ -562,11 +564,11 @@ impl ArenaSparseSubtrie {
                         }
 
                         self.num_dirty_leaves += was_clean as u64;
-                        handled[task.target_idx] = true;
+                        handled[task.target_idx - range_start] = true;
                     }
                 }
 
-                if next < range.end {
+                if next < range_end {
                     let (key, full_path, _) = &sorted_updates[next];
                     *slot = Some(ChangedSeekTask::new(
                         next,
@@ -583,13 +585,13 @@ impl ArenaSparseSubtrie {
             }
         }
 
-        if handled[range.clone()].iter().all(|handled| *handled) {
+        if handled.iter().all(|handled| *handled) {
             return;
         }
 
         self.buffers.cursor.reset(&self.arena, self.root, self.path);
-        for update_idx in range {
-            if !handled[update_idx] {
+        for (offset, update_idx) in (range_start..range_end).enumerate() {
+            if !handled[offset] {
                 self.update_changed_leaf_scalar(sorted_updates, update_idx);
             }
         }
