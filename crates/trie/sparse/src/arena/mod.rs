@@ -38,6 +38,11 @@ const TRACE_TARGET: &str = "trie::arena";
 /// depth or deeper belong to lower subtries.
 const UPPER_TRIE_MAX_DEPTH: usize = 2;
 
+/// Minimum contiguous touched updates in a lower subtrie before using interleaved read-only seeks.
+const INTERLEAVED_TOUCHED_SEEK_THRESHOLD: usize = 64;
+/// Number of in-flight read-only touched seeks.
+const INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE: usize = 16;
+
 /// Finds the sub-range of `sorted_keys[start..]` whose entries start with `prefix`.
 ///
 /// Returns the half-open range `start_idx..end_idx` into `sorted_keys`. The returned
@@ -348,7 +353,26 @@ impl ArenaSparseSubtrie {
 
         self.buffers.cursor.reset(&self.arena, self.root, self.path);
 
-        for (idx, &(key, ref full_path, ref update)) in sorted_updates.iter().enumerate() {
+        let mut idx = 0;
+        while idx < sorted_updates.len() {
+            if sorted_updates[idx].2.is_touched() {
+                let start = idx;
+                while idx < sorted_updates.len() && sorted_updates[idx].2.is_touched() {
+                    idx += 1;
+                }
+
+                if idx - start >= INTERLEAVED_TOUCHED_SEEK_THRESHOLD {
+                    self.buffers.cursor.drain(&mut self.arena);
+                    self.update_touched_leaves_interleaved(sorted_updates, start..idx);
+                    self.buffers.cursor.reset(&self.arena, self.root, self.path);
+                } else {
+                    self.update_touched_leaves_scalar(sorted_updates, start..idx);
+                }
+
+                continue;
+            }
+
+            let (key, ref full_path, ref update) = sorted_updates[idx];
             let find_result = self.buffers.cursor.seek(&mut self.arena, full_path);
 
             // If the path hits a blinded node, request a proof regardless of update type.
@@ -358,6 +382,7 @@ impl ArenaSparseSubtrie {
                     idx,
                     ArenaRequiredProof { key, min_len: (logical_len as u8 + 1).min(64) },
                 ));
+                idx += 1;
                 continue;
             }
 
@@ -398,6 +423,8 @@ impl ArenaSparseSubtrie {
                 }
                 LeafUpdate::Touched => {}
             }
+
+            idx += 1;
         }
 
         // Drain remaining cursor entries, propagating dirty state.
@@ -405,6 +432,74 @@ impl ArenaSparseSubtrie {
 
         #[cfg(debug_assertions)]
         self.debug_assert_counters();
+    }
+
+    /// Processes a contiguous run of touched updates with the reusable cursor.
+    fn update_touched_leaves_scalar(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) {
+        for touched_idx in range {
+            let (key, ref full_path, _) = sorted_updates[touched_idx];
+            let find_result = self.buffers.cursor.seek(&mut self.arena, full_path);
+            if matches!(find_result, SeekResult::Blinded) {
+                let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
+                self.required_proofs.push((
+                    touched_idx,
+                    ArenaRequiredProof { key, min_len: (logical_len as u8 + 1).min(64) },
+                ));
+            }
+        }
+    }
+
+    /// Processes a contiguous run of touched updates with read-only interleaved seeks.
+    fn update_touched_leaves_interleaved(
+        &mut self,
+        sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+        range: core::ops::Range<usize>,
+    ) {
+        let mut next = range.start;
+        let mut active = 0usize;
+        let mut slots = Vec::with_capacity(INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE);
+
+        for _ in 0..INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE {
+            let slot = (next < range.end).then(|| {
+                let (key, full_path, _) = &sorted_updates[next];
+                next += 1;
+                TouchedSeekTask::new(next - 1, *key, *full_path, self.root, self.path.len())
+            });
+            if slot.is_some() {
+                active += 1;
+            }
+            slots.push(slot);
+        }
+
+        while active > 0 {
+            for slot in &mut slots {
+                let Some(task) = slot.as_mut() else { continue };
+                let Some(proof) = task.step(&self.arena) else { continue };
+
+                if let Some(proof) = proof {
+                    self.required_proofs.push(proof);
+                }
+
+                if next < range.end {
+                    let (key, full_path, _) = &sorted_updates[next];
+                    *slot = Some(TouchedSeekTask::new(
+                        next,
+                        *key,
+                        *full_path,
+                        self.root,
+                        self.path.len(),
+                    ));
+                    next += 1;
+                } else {
+                    *slot = None;
+                    active -= 1;
+                }
+            }
+        }
     }
 
     /// Reveals nodes inside this subtrie. Uses [`ArenaCursor::seek`] to locate the ancestor
@@ -507,6 +602,106 @@ struct ArenaRequiredProof {
     key: B256,
     /// Minimum depth at which proof nodes should be returned.
     min_len: u8,
+}
+
+/// Phase for one read-only touched-update seek.
+#[derive(Debug, Clone, Copy)]
+enum TouchedSeekPhase {
+    /// Load and inspect the current node.
+    LoadCurrent,
+    /// Switch to a child whose arena slot was prefetched by the previous step.
+    UsePrefetched { child: Index, path_offset: usize },
+}
+
+/// A read-only sparse trie seek that can yield after issuing a child prefetch.
+#[derive(Debug, Clone, Copy)]
+struct TouchedSeekTask {
+    /// Index of the update in the subtrie's sorted update slice.
+    target_idx: usize,
+    /// Full account/storage key for proof requests.
+    key: B256,
+    /// Absolute nibble path of the touched leaf.
+    full_path: Nibbles,
+    /// Current node in the subtrie's arena.
+    current: Index,
+    /// Number of nibbles already consumed from `full_path`.
+    path_offset: usize,
+    /// Current execution phase.
+    phase: TouchedSeekPhase,
+}
+
+impl TouchedSeekTask {
+    const fn new(
+        target_idx: usize,
+        key: B256,
+        full_path: Nibbles,
+        current: Index,
+        path_offset: usize,
+    ) -> Self {
+        Self {
+            target_idx,
+            key,
+            full_path,
+            current,
+            path_offset,
+            phase: TouchedSeekPhase::LoadCurrent,
+        }
+    }
+
+    fn step(&mut self, arena: &NodeArena) -> Option<Option<(usize, ArenaRequiredProof)>> {
+        loop {
+            match self.phase {
+                TouchedSeekPhase::LoadCurrent => match &arena[self.current] {
+                    ArenaSparseNode::EmptyRoot |
+                    ArenaSparseNode::Leaf { .. } |
+                    ArenaSparseNode::Subtrie(_) |
+                    ArenaSparseNode::TakenSubtrie => return Some(None),
+                    ArenaSparseNode::Branch(branch) => {
+                        let logical_end = self.path_offset + branch.short_key.len();
+                        if self.full_path.len() <= logical_end ||
+                            self.full_path.slice(self.path_offset..logical_end) !=
+                                branch.short_key
+                        {
+                            return Some(None);
+                        }
+
+                        let child_nibble = self.full_path.get_unchecked(logical_end);
+                        let Some(branch_child_idx) =
+                            BranchChildIdx::new(branch.state_mask, child_nibble)
+                        else {
+                            return Some(None);
+                        };
+
+                        match &branch.children[branch_child_idx] {
+                            ArenaSparseNodeBranchChild::Blinded(_) => {
+                                return Some(Some((
+                                    self.target_idx,
+                                    ArenaRequiredProof {
+                                        key: self.key,
+                                        min_len: (logical_end as u8 + 1).min(64),
+                                    },
+                                )));
+                            }
+                            ArenaSparseNodeBranchChild::Revealed(child) => {
+                                let child = *child;
+                                arena.prefetch(child);
+                                self.phase = TouchedSeekPhase::UsePrefetched {
+                                    child,
+                                    path_offset: logical_end + 1,
+                                };
+                                return None;
+                            }
+                        }
+                    }
+                },
+                TouchedSeekPhase::UsePrefetched { child, path_offset } => {
+                    self.current = child;
+                    self.path_offset = path_offset;
+                    self.phase = TouchedSeekPhase::LoadCurrent;
+                }
+            }
+        }
+    }
 }
 
 /// An arena-based parallel sparse trie.
