@@ -304,8 +304,7 @@ impl ArenaSparseSubtrie {
         self.num_dirty_leaves = 0;
         self.arena = new_arena;
         self.root = new_root;
-        self.cached_memory_size =
-            self.arena.capacity() * NodeArena::slot_size() + new_nodes_heap_size;
+        self.cached_memory_size = self.arena.memory_size() + new_nodes_heap_size;
 
         #[cfg(debug_assertions)]
         self.debug_assert_counters();
@@ -2601,10 +2600,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
     }
 
     fn memory_size(&self) -> usize {
-        let slot_size = NodeArena::slot_size();
-
-        // Upper arena: capacity × slot size.
-        let upper = self.upper_arena.capacity() * slot_size;
+        let upper = self.upper_arena.memory_size();
 
         // Active subtries: cached total memory from last prune.
         let subtrie_size: usize = self

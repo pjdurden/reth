@@ -50,16 +50,13 @@ impl NodeArena {
         self.len == 0
     }
 
-    pub(super) fn capacity(&self) -> usize {
-        self.slots.capacity()
-    }
-
     pub(super) fn reserve(&mut self, additional: usize) {
-        self.slots.reserve(additional);
+        self.slots.reserve(additional.saturating_sub(self.free.len()));
     }
 
-    pub(super) const fn slot_size() -> usize {
-        mem::size_of::<ArenaSlot>()
+    pub(super) fn memory_size(&self) -> usize {
+        self.slots.capacity() * mem::size_of::<ArenaSlot>() +
+            self.free.capacity() * mem::size_of::<u32>()
     }
 
     pub(super) fn insert(&mut self, value: ArenaSparseNode) -> Index {
@@ -112,6 +109,8 @@ impl NodeArena {
     #[inline(always)]
     pub(super) fn prefetch(&self, idx: Index) {
         if idx.slot() < self.slots.len() {
+            // SAFETY: The bounds check above guarantees the computed address is within the
+            // allocation. The pointer is used only as a prefetch hint and is never dereferenced.
             prefetch_read(unsafe { self.slots.as_ptr().add(idx.slot()) });
         }
     }
@@ -197,6 +196,8 @@ impl<'a> Iterator for ArenaIterMut<'a> {
 fn prefetch_read<T>(ptr: *const T) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
+        // SAFETY: `prfm` is a non-faulting prefetch hint on supported AArch64 targets. The pointer
+        // is not dereferenced by Rust code and may refer to any address.
         core::arch::asm!(
             "prfm pldl1keep, [{addr}]",
             addr = in(reg) ptr,
@@ -206,6 +207,8 @@ fn prefetch_read<T>(ptr: *const T) {
 
     #[cfg(target_arch = "x86_64")]
     unsafe {
+        // SAFETY: `_mm_prefetch` is a cache hint. It does not dereference the pointer in Rust and
+        // imposes no validity requirement beyond forming the raw pointer value.
         core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
     }
 
