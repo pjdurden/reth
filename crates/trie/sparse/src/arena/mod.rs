@@ -618,7 +618,7 @@ struct LeafValueLookupTask<'a> {
     arena: &'a NodeArena,
     current: Index,
     path_offset: usize,
-    phase: TouchedSeekPhase,
+    phase: InterleavedSeekPhase,
 }
 
 impl<'a> LeafValueLookupTask<'a> {
@@ -634,14 +634,14 @@ impl<'a> LeafValueLookupTask<'a> {
             arena,
             current,
             path_offset: 0,
-            phase: TouchedSeekPhase::LoadCurrent,
+            phase: InterleavedSeekPhase::LoadCurrent,
         }
     }
 
     fn step(&mut self) -> LeafValueLookupStep<'a> {
         loop {
             match self.phase {
-                TouchedSeekPhase::LoadCurrent => match &self.arena[self.current] {
+                InterleavedSeekPhase::LoadCurrent => match &self.arena[self.current] {
                     ArenaSparseNode::EmptyRoot | ArenaSparseNode::TakenSubtrie => {
                         return self.done(None);
                     }
@@ -669,7 +669,7 @@ impl<'a> LeafValueLookupTask<'a> {
                             ArenaSparseNodeBranchChild::Revealed(child) => {
                                 let child = *child;
                                 self.arena.prefetch(child);
-                                self.phase = TouchedSeekPhase::UsePrefetched {
+                                self.phase = InterleavedSeekPhase::UsePrefetched {
                                     child,
                                     path_offset: logical_end + 1,
                                 };
@@ -682,17 +682,17 @@ impl<'a> LeafValueLookupTask<'a> {
                         self.arena = &subtrie.arena;
                         let child = subtrie.root;
                         self.arena.prefetch(child);
-                        self.phase = TouchedSeekPhase::UsePrefetched {
+                        self.phase = InterleavedSeekPhase::UsePrefetched {
                             child,
                             path_offset: self.path_offset,
                         };
                         return LeafValueLookupStep::Pending;
                     }
                 },
-                TouchedSeekPhase::UsePrefetched { child, path_offset } => {
+                InterleavedSeekPhase::UsePrefetched { child, path_offset } => {
                     self.current = child;
                     self.path_offset = path_offset;
-                    self.phase = TouchedSeekPhase::LoadCurrent;
+                    self.phase = InterleavedSeekPhase::LoadCurrent;
                 }
             }
         }
@@ -710,9 +710,9 @@ enum TouchedSeekResult {
     Proof((usize, ArenaRequiredProof)),
 }
 
-/// Phase for one read-only touched-update seek.
+/// Phase for one interleaved read-only trie seek.
 #[derive(Debug, Clone, Copy)]
-enum TouchedSeekPhase {
+enum InterleavedSeekPhase {
     LoadCurrent,
     UsePrefetched { child: Index, path_offset: usize },
 }
@@ -725,7 +725,7 @@ struct TouchedSeekTask {
     full_path: Nibbles,
     current: Index,
     path_offset: usize,
-    phase: TouchedSeekPhase,
+    phase: InterleavedSeekPhase,
 }
 
 impl TouchedSeekTask {
@@ -742,14 +742,14 @@ impl TouchedSeekTask {
             full_path,
             current,
             path_offset,
-            phase: TouchedSeekPhase::LoadCurrent,
+            phase: InterleavedSeekPhase::LoadCurrent,
         }
     }
 
     fn step(&mut self, arena: &NodeArena) -> TouchedSeekResult {
         loop {
             match self.phase {
-                TouchedSeekPhase::LoadCurrent => match &arena[self.current] {
+                InterleavedSeekPhase::LoadCurrent => match &arena[self.current] {
                     ArenaSparseNode::EmptyRoot |
                     ArenaSparseNode::Leaf { .. } |
                     ArenaSparseNode::Subtrie(_) |
@@ -783,7 +783,7 @@ impl TouchedSeekTask {
                             ArenaSparseNodeBranchChild::Revealed(child) => {
                                 let child = *child;
                                 arena.prefetch(child);
-                                self.phase = TouchedSeekPhase::UsePrefetched {
+                                self.phase = InterleavedSeekPhase::UsePrefetched {
                                     child,
                                     path_offset: logical_end + 1,
                                 };
@@ -792,10 +792,10 @@ impl TouchedSeekTask {
                         }
                     }
                 },
-                TouchedSeekPhase::UsePrefetched { child, path_offset } => {
+                InterleavedSeekPhase::UsePrefetched { child, path_offset } => {
                     self.current = child;
                     self.path_offset = path_offset;
-                    self.phase = TouchedSeekPhase::LoadCurrent;
+                    self.phase = InterleavedSeekPhase::LoadCurrent;
                 }
             }
         }
