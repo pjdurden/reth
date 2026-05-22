@@ -2,7 +2,7 @@ use super::{
     ArenaParallelSparseTrie, ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeBranchChild,
     ArenaSparseNodeState, ArenaSparseSubtrie, BranchChildIdx, Index, NodeArena,
 };
-use crate::LeafUpdate;
+use crate::{LeafUpdate, SparseTrie};
 use alloy_primitives::B256;
 use alloy_trie::TrieMask;
 use rand::{seq::SliceRandom, SeedableRng};
@@ -238,7 +238,9 @@ fn build_synthetic_touched_subtrie(
 
     let mut arena = NodeArena::with_capacity(paths.len().saturating_mul(depth));
     let blinded = RlpNode::word_rlp(&B256::ZERO);
-    let root = build_synthetic_touched_node(&mut arena, &paths, 0, depth, &blinded);
+    let root = build_synthetic_layered_root(&mut arena, &paths, depth, |_| {
+        ArenaSparseNodeBranchChild::Blinded(blinded.clone())
+    });
 
     let updates = paths
         .into_iter()
@@ -253,24 +255,73 @@ fn build_synthetic_touched_subtrie(
     (subtrie, updates)
 }
 
-fn build_synthetic_touched_node(
+fn build_synthetic_value_trie(
+    num_paths: usize,
+    depth: usize,
+) -> (ArenaParallelSparseTrie, Vec<Nibbles>) {
+    assert!(depth > 0, "depth must be non-zero");
+
+    let mut paths = Vec::with_capacity(num_paths);
+    for chain in 0..num_paths {
+        let mut path = Nibbles::default();
+        for level in 0..depth {
+            path.push_unchecked(bench_nibble(chain, level));
+        }
+        paths.push(path);
+    }
+    paths.sort_unstable();
+    paths.dedup();
+
+    let mut arena = NodeArena::with_capacity(paths.len().saturating_mul(depth + 1));
+    let root = build_synthetic_layered_root(&mut arena, &paths, depth, |arena| {
+        ArenaSparseNodeBranchChild::Revealed(arena.insert(ArenaSparseNode::Leaf {
+            state: ArenaSparseNodeState::Revealed,
+            value: Vec::new(),
+            key: Nibbles::default(),
+        }))
+    });
+
+    let mut subtrie = ArenaSparseSubtrie::new(false);
+    subtrie.arena = arena;
+    subtrie.root = root;
+    subtrie.num_leaves = paths.len() as u64;
+
+    let mut trie = ArenaParallelSparseTrie::default();
+    trie.upper_arena = NodeArena::new();
+    trie.root = trie.upper_arena.insert(ArenaSparseNode::Subtrie(subtrie));
+
+    paths.shuffle(&mut rand::rngs::StdRng::seed_from_u64(0xA11C_E5EED));
+
+    (trie, paths)
+}
+
+fn build_synthetic_layered_root(
     arena: &mut NodeArena,
     paths: &[Nibbles],
-    offset: usize,
     depth: usize,
-    blinded: &RlpNode,
+    mut terminal_child: impl FnMut(&mut NodeArena) -> ArenaSparseNodeBranchChild,
 ) -> Index {
     debug_assert!(!paths.is_empty());
-    debug_assert!(offset < depth);
+    let mut current = paths.iter().map(|path| (*path, terminal_child(arena))).collect::<Vec<_>>();
 
-    if paths.len() == 1 {
-        let path = paths[0];
-        let mut child = ArenaSparseNodeBranchChild::Blinded(blinded.clone());
-        for level in (offset..depth).rev() {
-            let child_nibble = path.get_unchecked(level);
-            let state_mask = TrieMask::from(1u16 << child_nibble);
-            let mut children = SmallVec::with_capacity(1);
-            children.push(child);
+    for level in (0..depth).rev() {
+        let mut next = Vec::new();
+        let mut start = 0;
+        while start < current.len() {
+            let parent_prefix = current[start].0.slice(..level);
+            let mut end = start + 1;
+            while end < current.len() && current[end].0.starts_with(&parent_prefix) {
+                end += 1;
+            }
+
+            let mut children = SmallVec::new();
+            let mut state_mask = TrieMask::default();
+            for (path, child) in &current[start..end] {
+                let child_nibble = path.get_unchecked(level);
+                state_mask.set_bit(child_nibble);
+                children.push(child.clone());
+            }
+
             let branch = ArenaSparseNodeBranch {
                 state: ArenaSparseNodeState::Revealed,
                 children,
@@ -278,37 +329,18 @@ fn build_synthetic_touched_node(
                 short_key: Nibbles::default(),
                 branch_masks: BranchNodeMasks::default(),
             };
-            child =
-                ArenaSparseNodeBranchChild::Revealed(arena.insert(ArenaSparseNode::Branch(branch)));
+            next.push((
+                parent_prefix,
+                ArenaSparseNodeBranchChild::Revealed(arena.insert(ArenaSparseNode::Branch(branch))),
+            ));
+            start = end;
         }
-        let ArenaSparseNodeBranchChild::Revealed(root) = child else { unreachable!() };
-        return root;
+        current = next;
     }
 
-    let mut children = SmallVec::new();
-    let mut state_mask = TrieMask::default();
-    let mut start = 0;
-    while start < paths.len() {
-        let child_nibble = paths[start].get_unchecked(offset);
-        let mut end = start + 1;
-        while end < paths.len() && paths[end].get_unchecked(offset) == child_nibble {
-            end += 1;
-        }
-
-        let child =
-            build_synthetic_touched_node(arena, &paths[start..end], offset + 1, depth, blinded);
-        state_mask.set_bit(child_nibble);
-        children.push(ArenaSparseNodeBranchChild::Revealed(child));
-        start = end;
-    }
-
-    arena.insert(ArenaSparseNode::Branch(ArenaSparseNodeBranch {
-        state: ArenaSparseNodeState::Revealed,
-        children,
-        state_mask,
-        short_key: Nibbles::default(),
-        branch_masks: BranchNodeMasks::default(),
-    }))
+    let (_, root) = current.pop().expect("root exists");
+    let ArenaSparseNodeBranchChild::Revealed(root) = root else { unreachable!() };
+    root
 }
 
 fn bench_nibble(chain: usize, level: usize) -> u8 {
@@ -405,5 +437,46 @@ fn bench_touched_subtrie_update() {
          interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x proofs={}",
         scalar_ns / interleaved_ns,
         interleaved_proofs
+    );
+}
+
+#[test]
+#[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
+fn bench_batched_leaf_value_lookup() {
+    let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let num_paths = bench_items_for_target(1 << 16, depth + 1);
+    let (trie, paths) = build_synthetic_value_trie(num_paths, depth);
+
+    let arena_memory_size = match &trie.upper_arena[trie.root] {
+        ArenaSparseNode::Subtrie(subtrie) => subtrie.arena.memory_size(),
+        _ => unreachable!(),
+    };
+    eprintln!(
+        "leaf_value_lookup_bench lookups={} depth={} arena_memory_mib={:.1}",
+        paths.len(),
+        depth,
+        arena_memory_size as f64 / (1024.0 * 1024.0)
+    );
+
+    let started = Instant::now();
+    let scalar_found =
+        paths.iter().filter(|path| black_box(trie.get_leaf_value(path).is_some())).count();
+    let scalar_elapsed = started.elapsed();
+
+    let started = Instant::now();
+    let values = trie.get_leaf_values(&paths);
+    let batched_elapsed = started.elapsed();
+    let batched_found = black_box(values.iter().filter(|value| value.is_some()).count());
+
+    assert_eq!(scalar_found, batched_found);
+    assert_eq!(scalar_found, paths.len());
+
+    let lookups = paths.len() as f64;
+    let scalar_ns = scalar_elapsed.as_nanos() as f64 / lookups;
+    let batched_ns = batched_elapsed.as_nanos() as f64 / lookups;
+    eprintln!(
+        "leaf_value_lookup_bench scalar_ns_per_lookup={scalar_ns:.1} \
+         batched_ns_per_lookup={batched_ns:.1} speedup={:.2}x",
+        scalar_ns / batched_ns
     );
 }

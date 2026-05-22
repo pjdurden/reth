@@ -42,6 +42,8 @@ const UPPER_TRIE_MAX_DEPTH: usize = 2;
 const INTERLEAVED_TOUCHED_SEEK_THRESHOLD: usize = 64;
 /// Number of in-flight read-only touched seeks.
 const INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE: usize = 8;
+/// Number of in-flight read-only leaf value lookups.
+const INTERLEAVED_LEAF_VALUE_LOOKUP_GROUP_SIZE: usize = 8;
 
 /// Finds the sub-range of `sorted_keys[start..]` whose entries start with `prefix`.
 ///
@@ -604,6 +606,103 @@ struct ArenaRequiredProof {
     min_len: u8,
 }
 
+enum LeafValueLookupStep<'a> {
+    Pending,
+    Done { target_idx: usize, value: Option<&'a Vec<u8>> },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LeafValueLookupTask<'a> {
+    target_idx: usize,
+    full_path: Nibbles,
+    arena: &'a NodeArena,
+    current: Index,
+    path_offset: usize,
+    phase: TouchedSeekPhase,
+}
+
+impl<'a> LeafValueLookupTask<'a> {
+    const fn new(
+        target_idx: usize,
+        full_path: Nibbles,
+        arena: &'a NodeArena,
+        current: Index,
+    ) -> Self {
+        Self {
+            target_idx,
+            full_path,
+            arena,
+            current,
+            path_offset: 0,
+            phase: TouchedSeekPhase::LoadCurrent,
+        }
+    }
+
+    fn step(&mut self) -> LeafValueLookupStep<'a> {
+        loop {
+            match self.phase {
+                TouchedSeekPhase::LoadCurrent => match &self.arena[self.current] {
+                    ArenaSparseNode::EmptyRoot | ArenaSparseNode::TakenSubtrie => {
+                        return self.done(None);
+                    }
+                    ArenaSparseNode::Leaf { key, value, .. } => {
+                        let remaining = self.full_path.slice(self.path_offset..);
+                        return self.done((remaining == *key).then_some(value));
+                    }
+                    ArenaSparseNode::Branch(branch) => {
+                        let logical_end = self.path_offset + branch.short_key.len();
+                        if self.full_path.len() <= logical_end ||
+                            self.full_path.slice(self.path_offset..logical_end) !=
+                                branch.short_key
+                        {
+                            return self.done(None);
+                        }
+
+                        let child_nibble = self.full_path.get_unchecked(logical_end);
+                        let Some(child_idx) = BranchChildIdx::new(branch.state_mask, child_nibble)
+                        else {
+                            return self.done(None);
+                        };
+
+                        match &branch.children[child_idx] {
+                            ArenaSparseNodeBranchChild::Blinded(_) => return self.done(None),
+                            ArenaSparseNodeBranchChild::Revealed(child) => {
+                                let child = *child;
+                                self.arena.prefetch(child);
+                                self.phase = TouchedSeekPhase::UsePrefetched {
+                                    child,
+                                    path_offset: logical_end + 1,
+                                };
+                                return LeafValueLookupStep::Pending;
+                            }
+                        }
+                    }
+                    ArenaSparseNode::Subtrie(subtrie) => {
+                        debug_assert_eq!(self.path_offset, subtrie.path.len());
+                        self.arena = &subtrie.arena;
+                        let child = subtrie.root;
+                        self.arena.prefetch(child);
+                        self.phase = TouchedSeekPhase::UsePrefetched {
+                            child,
+                            path_offset: self.path_offset,
+                        };
+                        return LeafValueLookupStep::Pending;
+                    }
+                },
+                TouchedSeekPhase::UsePrefetched { child, path_offset } => {
+                    self.current = child;
+                    self.path_offset = path_offset;
+                    self.phase = TouchedSeekPhase::LoadCurrent;
+                }
+            }
+        }
+    }
+
+    fn done(&self, value: Option<&'a Vec<u8>>) -> LeafValueLookupStep<'a> {
+        LeafValueLookupStep::Done { target_idx: self.target_idx, value }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum TouchedSeekResult {
     Pending,
@@ -819,6 +918,61 @@ impl ArenaParallelSparseTrie {
     ) -> Self {
         self.parallelism_thresholds = thresholds;
         self
+    }
+
+    /// Retrieves leaf values for `full_paths`, preserving input order.
+    ///
+    /// This is the batched counterpart of [`SparseTrie::get_leaf_value`]. It interleaves
+    /// independent read-only traversals so cache misses from one path can overlap with useful
+    /// work on other paths.
+    pub fn get_leaf_values<'a>(&'a self, full_paths: &[Nibbles]) -> Vec<Option<&'a Vec<u8>>> {
+        if full_paths.is_empty() {
+            return Vec::new();
+        }
+
+        let mut next = 0usize;
+        let mut active = 0usize;
+        let mut slots = Vec::with_capacity(INTERLEAVED_LEAF_VALUE_LOOKUP_GROUP_SIZE);
+        let mut results = vec![None; full_paths.len()];
+
+        for _ in 0..INTERLEAVED_LEAF_VALUE_LOOKUP_GROUP_SIZE {
+            let slot = full_paths.get(next).copied().map(|full_path| {
+                let task = LeafValueLookupTask::new(next, full_path, &self.upper_arena, self.root);
+                next += 1;
+                task
+            });
+            if slot.is_some() {
+                active += 1;
+            }
+            slots.push(slot);
+        }
+
+        while active > 0 {
+            for slot in &mut slots {
+                let Some(task) = slot.as_mut() else { continue };
+                match task.step() {
+                    LeafValueLookupStep::Pending => continue,
+                    LeafValueLookupStep::Done { target_idx, value } => {
+                        results[target_idx] = value;
+                    }
+                }
+
+                if let Some(full_path) = full_paths.get(next).copied() {
+                    *slot = Some(LeafValueLookupTask::new(
+                        next,
+                        full_path,
+                        &self.upper_arena,
+                        self.root,
+                    ));
+                    next += 1;
+                } else {
+                    *slot = None;
+                    active -= 1;
+                }
+            }
+        }
+
+        results
     }
 
     /// Resets the debug recorder and records the current trie state as `SetRoot` + `RevealNodes`
@@ -3433,6 +3587,43 @@ mod tests {
             changeset.entry(key).or_insert(value);
         }
         changeset
+    }
+
+    #[test]
+    fn test_get_leaf_values_matches_scalar_lookup() {
+        let key_1 = B256::repeat_byte(0x11);
+        let key_2 = B256::repeat_byte(0x22);
+        let key_3 = B256::repeat_byte(0x33);
+        let missing = B256::repeat_byte(0x44);
+
+        let mut trie = ArenaParallelSparseTrie::default();
+        let mut updates = B256Map::from_iter([
+            (key_1, LeafUpdate::Changed(vec![0x01])),
+            (key_2, LeafUpdate::Changed(vec![0x02, 0x03])),
+            (key_3, LeafUpdate::Changed(vec![0x04, 0x05, 0x06])),
+        ]);
+        trie.update_leaves(&mut updates, |key, min_len| {
+            panic!("unexpected proof request for {key:?} at {min_len}")
+        })
+        .expect("updates should succeed");
+
+        let paths = vec![
+            Nibbles::unpack(key_2),
+            Nibbles::unpack(missing),
+            Nibbles::unpack(key_1),
+            Nibbles::unpack(key_3),
+            Nibbles::unpack(missing),
+        ];
+
+        let scalar =
+            paths.iter().map(|path| trie.get_leaf_value(path).cloned()).collect::<Vec<_>>();
+        let batched = trie
+            .get_leaf_values(&paths)
+            .into_iter()
+            .map(|value| value.cloned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(batched, scalar);
     }
 
     proptest! {
