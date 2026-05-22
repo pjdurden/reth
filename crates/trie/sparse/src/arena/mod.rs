@@ -679,17 +679,7 @@ impl ArenaSparseSubtrie {
             return;
         };
 
-        let mut removals_by_parent = HashMap::<Index, usize>::default();
-        for target in &targets {
-            *removals_by_parent.entry(target.parent_idx).or_default() += 1;
-        }
-
-        if removals_by_parent.iter().any(|(parent_idx, removals)| {
-            let ArenaSparseNode::Branch(branch) = &self.arena[*parent_idx] else {
-                return true;
-            };
-            branch.state_mask.count_bits() as usize <= *removals + 1
-        }) {
+        if !self.can_remove_without_collapse(&targets) {
             self.update_removed_leaves_scalar_with_reset(sorted_updates, range);
             return;
         }
@@ -711,6 +701,20 @@ impl ArenaSparseSubtrie {
             self.num_leaves -= 1;
             self.num_dirty_leaves -= removed_was_dirty as u64;
         }
+    }
+
+    fn can_remove_without_collapse(&self, targets: &[RemovalSeekTarget]) -> bool {
+        let mut removals_by_parent = HashMap::<Index, usize>::default();
+        for target in targets {
+            *removals_by_parent.entry(target.parent_idx).or_default() += 1;
+        }
+
+        removals_by_parent.into_iter().all(|(parent_idx, removals)| {
+            let ArenaSparseNode::Branch(branch) = &self.arena[parent_idx] else {
+                return false;
+            };
+            branch.state_mask.count_bits() as usize > removals + 1
+        })
     }
 
     fn find_removable_leaves_interleaved(
