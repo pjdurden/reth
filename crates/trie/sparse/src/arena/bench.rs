@@ -8,7 +8,32 @@ use alloy_trie::TrieMask;
 use rand::{seq::SliceRandom, SeedableRng};
 use reth_trie_common::{BranchNodeMasks, LeafNode, Nibbles, ProofTrieNodeV2, RlpNode, TrieNodeV2};
 use smallvec::SmallVec;
-use std::{env, hint::black_box, time::Instant};
+use std::{env, hint::black_box, io::Write, time::Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchRunMode {
+    Both,
+    Scalar,
+    Interleaved,
+}
+
+impl BenchRunMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Scalar => "scalar",
+            Self::Interleaved => "interleaved",
+        }
+    }
+
+    const fn includes_scalar(self) -> bool {
+        matches!(self, Self::Both | Self::Scalar)
+    }
+
+    const fn includes_interleaved(self) -> bool {
+        matches!(self, Self::Both | Self::Interleaved)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ArenaBenchLookup {
@@ -484,6 +509,26 @@ fn env_usize(name: &str, default: usize) -> usize {
     env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
 }
 
+fn bench_run_mode() -> BenchRunMode {
+    match env::var("RETH_ARENA_AMAC_BENCH_MODE").as_deref() {
+        Ok("scalar") => BenchRunMode::Scalar,
+        Ok("interleaved") | Ok("batched") => BenchRunMode::Interleaved,
+        Ok("both") | Err(_) => BenchRunMode::Both,
+        Ok(mode) => panic!("unknown RETH_ARENA_AMAC_BENCH_MODE: {mode}"),
+    }
+}
+
+fn pause_before_timed_phase(label: &str, mode: BenchRunMode) {
+    if env::var_os("RETH_ARENA_AMAC_BENCH_PAUSE").is_none() {
+        return;
+    }
+
+    eprintln!("{label} ready pid={} mode={}", std::process::id(), mode.as_str());
+    std::io::stderr().flush().unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+}
+
 fn bench_items_for_target(default_items: usize, slots_per_item: usize) -> usize {
     if let Ok(rss_gib) = env::var("RETH_ARENA_AMAC_BENCH_RSS_GIB") {
         let target_bytes =
@@ -534,6 +579,7 @@ fn bench_interleaved_arena_lookup() {
 #[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
 fn bench_removed_subtrie_update() {
     let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let mode = bench_run_mode();
     let num_groups = bench_items_for_target(1 << 14, 16 * (depth + 1));
 
     let (subtrie, updates) = build_synthetic_removal_subtrie(num_groups, depth);
@@ -544,42 +590,69 @@ fn bench_removed_subtrie_update() {
         subtrie.arena.memory_size() as f64 / (1024.0 * 1024.0)
     );
 
-    let mut scalar_subtrie = subtrie.clone();
-    scalar_subtrie.buffers.cursor.reset(
-        &scalar_subtrie.arena,
-        scalar_subtrie.root,
-        scalar_subtrie.path,
-    );
-    let started = Instant::now();
-    scalar_subtrie.update_removed_leaves_scalar(&updates, 0..updates.len());
-    scalar_subtrie.buffers.cursor.drain(&mut scalar_subtrie.arena);
-    let scalar_elapsed = started.elapsed();
-    let scalar_leaves = black_box(scalar_subtrie.num_leaves);
+    let update_count = updates.len() as f64;
+    let mut scalar_subtrie = mode.includes_scalar().then(|| subtrie.clone());
+    if let Some(subtrie) = scalar_subtrie.as_mut() {
+        subtrie.buffers.cursor.reset(&subtrie.arena, subtrie.root, subtrie.path);
+    }
+    let mut interleaved_subtrie = mode.includes_interleaved().then(|| subtrie.clone());
 
-    let mut interleaved_subtrie = subtrie;
-    let started = Instant::now();
-    interleaved_subtrie.update_removed_leaves_interleaved(&updates, 0..updates.len());
-    let interleaved_elapsed = started.elapsed();
-    let interleaved_leaves = black_box(interleaved_subtrie.num_leaves);
+    pause_before_timed_phase("removed_update_bench", mode);
 
-    assert_eq!(scalar_leaves, interleaved_leaves);
-    assert_eq!(scalar_subtrie.num_dirty_leaves, interleaved_subtrie.num_dirty_leaves);
+    let scalar = scalar_subtrie.as_mut().map(|subtrie| {
+        let started = Instant::now();
+        subtrie.update_removed_leaves_scalar(&updates, 0..updates.len());
+        subtrie.buffers.cursor.drain(&mut subtrie.arena);
+        let elapsed = started.elapsed();
+        (
+            black_box(subtrie.num_leaves),
+            subtrie.num_dirty_leaves,
+            elapsed.as_nanos() as f64 / update_count,
+        )
+    });
 
-    let updates = updates.len() as f64;
-    let scalar_ns = scalar_elapsed.as_nanos() as f64 / updates;
-    let interleaved_ns = interleaved_elapsed.as_nanos() as f64 / updates;
-    eprintln!(
-        "removed_update_bench scalar_ns_per_update={scalar_ns:.1} \
-         interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x leaves={}",
-        scalar_ns / interleaved_ns,
-        interleaved_leaves
-    );
+    let interleaved = interleaved_subtrie.as_mut().map(|subtrie| {
+        let started = Instant::now();
+        subtrie.update_removed_leaves_interleaved(&updates, 0..updates.len());
+        let elapsed = started.elapsed();
+        (
+            black_box(subtrie.num_leaves),
+            subtrie.num_dirty_leaves,
+            elapsed.as_nanos() as f64 / update_count,
+        )
+    });
+
+    match (scalar, interleaved) {
+        (
+            Some((scalar_leaves, scalar_dirty, scalar_ns)),
+            Some((interleaved_leaves, interleaved_dirty, interleaved_ns)),
+        ) => {
+            assert_eq!(scalar_leaves, interleaved_leaves);
+            assert_eq!(scalar_dirty, interleaved_dirty);
+            eprintln!(
+                "removed_update_bench scalar_ns_per_update={scalar_ns:.1} \
+                 interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x leaves={}",
+                scalar_ns / interleaved_ns,
+                interleaved_leaves
+            );
+        }
+        (Some((leaves, _, scalar_ns)), None) => {
+            eprintln!("removed_update_bench scalar_ns_per_update={scalar_ns:.1} leaves={leaves}");
+        }
+        (None, Some((leaves, _, interleaved_ns))) => {
+            eprintln!(
+                "removed_update_bench interleaved_ns_per_update={interleaved_ns:.1} leaves={leaves}"
+            );
+        }
+        (None, None) => unreachable!(),
+    }
 }
 
 #[test]
 #[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
 fn bench_changed_subtrie_update() {
     let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let mode = bench_run_mode();
     let num_paths = bench_items_for_target(1 << 16, depth + 1);
 
     let (subtrie, updates) = build_synthetic_changed_subtrie(num_paths, depth);
@@ -590,42 +663,69 @@ fn bench_changed_subtrie_update() {
         subtrie.arena.memory_size() as f64 / (1024.0 * 1024.0)
     );
 
-    let mut scalar_subtrie = subtrie.clone();
-    scalar_subtrie.buffers.cursor.reset(
-        &scalar_subtrie.arena,
-        scalar_subtrie.root,
-        scalar_subtrie.path,
-    );
-    let started = Instant::now();
-    scalar_subtrie.update_changed_leaves_scalar(&updates, 0..updates.len());
-    scalar_subtrie.buffers.cursor.drain(&mut scalar_subtrie.arena);
-    let scalar_elapsed = started.elapsed();
-    let scalar_dirty = black_box(scalar_subtrie.num_dirty_leaves);
+    let update_count = updates.len() as f64;
+    let mut scalar_subtrie = mode.includes_scalar().then(|| subtrie.clone());
+    if let Some(subtrie) = scalar_subtrie.as_mut() {
+        subtrie.buffers.cursor.reset(&subtrie.arena, subtrie.root, subtrie.path);
+    }
+    let mut interleaved_subtrie = mode.includes_interleaved().then(|| subtrie.clone());
 
-    let mut interleaved_subtrie = subtrie;
-    let started = Instant::now();
-    interleaved_subtrie.update_changed_leaves_interleaved(&updates, 0..updates.len());
-    let interleaved_elapsed = started.elapsed();
-    let interleaved_dirty = black_box(interleaved_subtrie.num_dirty_leaves);
+    pause_before_timed_phase("changed_update_bench", mode);
 
-    assert_eq!(scalar_dirty, interleaved_dirty);
-    assert_eq!(scalar_subtrie.num_leaves, interleaved_subtrie.num_leaves);
+    let scalar = scalar_subtrie.as_mut().map(|subtrie| {
+        let started = Instant::now();
+        subtrie.update_changed_leaves_scalar(&updates, 0..updates.len());
+        subtrie.buffers.cursor.drain(&mut subtrie.arena);
+        let elapsed = started.elapsed();
+        (
+            subtrie.num_leaves,
+            black_box(subtrie.num_dirty_leaves),
+            elapsed.as_nanos() as f64 / update_count,
+        )
+    });
 
-    let updates = updates.len() as f64;
-    let scalar_ns = scalar_elapsed.as_nanos() as f64 / updates;
-    let interleaved_ns = interleaved_elapsed.as_nanos() as f64 / updates;
-    eprintln!(
-        "changed_update_bench scalar_ns_per_update={scalar_ns:.1} \
-         interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x dirty={}",
-        scalar_ns / interleaved_ns,
-        interleaved_dirty
-    );
+    let interleaved = interleaved_subtrie.as_mut().map(|subtrie| {
+        let started = Instant::now();
+        subtrie.update_changed_leaves_interleaved(&updates, 0..updates.len());
+        let elapsed = started.elapsed();
+        (
+            subtrie.num_leaves,
+            black_box(subtrie.num_dirty_leaves),
+            elapsed.as_nanos() as f64 / update_count,
+        )
+    });
+
+    match (scalar, interleaved) {
+        (
+            Some((scalar_leaves, scalar_dirty, scalar_ns)),
+            Some((interleaved_leaves, interleaved_dirty, interleaved_ns)),
+        ) => {
+            assert_eq!(scalar_dirty, interleaved_dirty);
+            assert_eq!(scalar_leaves, interleaved_leaves);
+            eprintln!(
+                "changed_update_bench scalar_ns_per_update={scalar_ns:.1} \
+                 interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x dirty={}",
+                scalar_ns / interleaved_ns,
+                interleaved_dirty
+            );
+        }
+        (Some((_, dirty, scalar_ns)), None) => {
+            eprintln!("changed_update_bench scalar_ns_per_update={scalar_ns:.1} dirty={dirty}");
+        }
+        (None, Some((_, dirty, interleaved_ns))) => {
+            eprintln!(
+                "changed_update_bench interleaved_ns_per_update={interleaved_ns:.1} dirty={dirty}"
+            );
+        }
+        (None, None) => unreachable!(),
+    }
 }
 
 #[test]
 #[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
 fn bench_reveal_subtrie() {
     let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let mode = bench_run_mode();
     let num_paths = bench_items_for_target(1 << 16, depth);
 
     let (subtrie, nodes) = build_synthetic_reveal_subtrie(num_paths, depth);
@@ -636,40 +736,64 @@ fn bench_reveal_subtrie() {
         subtrie.arena.memory_size() as f64 / (1024.0 * 1024.0)
     );
 
-    let mut scalar_subtrie = subtrie.clone();
-    let mut scalar_nodes = nodes.clone();
-    let started = Instant::now();
-    scalar_subtrie.reveal_nodes_scalar(&mut scalar_nodes);
-    let scalar_elapsed = started.elapsed();
-    let scalar_leaves = black_box(scalar_subtrie.num_leaves);
+    let node_count = nodes.len() as f64;
+    let mut scalar_subtrie = mode.includes_scalar().then(|| subtrie.clone());
+    let mut scalar_nodes = mode.includes_scalar().then(|| nodes.clone());
+    let mut interleaved_subtrie = mode.includes_interleaved().then(|| subtrie.clone());
+    let mut interleaved_nodes = mode.includes_interleaved().then(|| nodes.clone());
 
-    let mut interleaved_subtrie = subtrie;
-    let mut interleaved_nodes = nodes;
-    let started = Instant::now();
-    interleaved_subtrie.reveal_nodes_interleaved(&mut interleaved_nodes);
-    let interleaved_elapsed = started.elapsed();
-    let interleaved_leaves = black_box(interleaved_subtrie.num_leaves);
+    pause_before_timed_phase("reveal_subtrie_bench", mode);
 
-    assert_eq!(scalar_leaves, interleaved_leaves);
+    let scalar = match (scalar_subtrie.as_mut(), scalar_nodes.as_mut()) {
+        (Some(subtrie), Some(nodes)) => {
+            let started = Instant::now();
+            subtrie.reveal_nodes_scalar(nodes);
+            let elapsed = started.elapsed();
+            Some((black_box(subtrie.num_leaves), elapsed.as_nanos() as f64 / node_count))
+        }
+        _ => None,
+    };
 
-    let nodes = scalar_leaves as f64;
-    let scalar_ns = scalar_elapsed.as_nanos() as f64 / nodes;
-    let interleaved_ns = interleaved_elapsed.as_nanos() as f64 / nodes;
-    eprintln!(
-        "reveal_subtrie_bench scalar_ns_per_node={scalar_ns:.1} \
-         interleaved_ns_per_node={interleaved_ns:.1} speedup={:.2}x leaves={}",
-        scalar_ns / interleaved_ns,
-        interleaved_leaves
-    );
+    let interleaved = match (interleaved_subtrie.as_mut(), interleaved_nodes.as_mut()) {
+        (Some(subtrie), Some(nodes)) => {
+            let started = Instant::now();
+            subtrie.reveal_nodes_interleaved(nodes);
+            let elapsed = started.elapsed();
+            Some((black_box(subtrie.num_leaves), elapsed.as_nanos() as f64 / node_count))
+        }
+        _ => None,
+    };
+
+    match (scalar, interleaved) {
+        (Some((scalar_leaves, scalar_ns)), Some((interleaved_leaves, interleaved_ns))) => {
+            assert_eq!(scalar_leaves, interleaved_leaves);
+            eprintln!(
+                "reveal_subtrie_bench scalar_ns_per_node={scalar_ns:.1} \
+                 interleaved_ns_per_node={interleaved_ns:.1} speedup={:.2}x leaves={}",
+                scalar_ns / interleaved_ns,
+                interleaved_leaves
+            );
+        }
+        (Some((leaves, scalar_ns)), None) => {
+            eprintln!("reveal_subtrie_bench scalar_ns_per_node={scalar_ns:.1} leaves={leaves}");
+        }
+        (None, Some((leaves, interleaved_ns))) => {
+            eprintln!(
+                "reveal_subtrie_bench interleaved_ns_per_node={interleaved_ns:.1} leaves={leaves}"
+            );
+        }
+        (None, None) => unreachable!(),
+    }
 }
 
 #[test]
 #[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
 fn bench_touched_subtrie_update() {
     let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let mode = bench_run_mode();
     let num_paths = bench_items_for_target(1 << 16, depth);
 
-    let (mut subtrie, updates) = build_synthetic_touched_subtrie(num_paths, depth);
+    let (subtrie, updates) = build_synthetic_touched_subtrie(num_paths, depth);
     eprintln!(
         "touched_update_bench updates={} depth={} arena_memory_mib={:.1}",
         updates.len(),
@@ -677,36 +801,57 @@ fn bench_touched_subtrie_update() {
         subtrie.arena.memory_size() as f64 / (1024.0 * 1024.0)
     );
 
-    subtrie.buffers.cursor.reset(&subtrie.arena, subtrie.root, subtrie.path);
-    let started = Instant::now();
-    subtrie.update_touched_leaves_scalar(&updates, 0..updates.len());
-    subtrie.buffers.cursor.drain(&mut subtrie.arena);
-    let scalar_elapsed = started.elapsed();
-    let scalar_proofs = black_box(subtrie.required_proofs.len());
+    let update_count = updates.len() as f64;
+    let mut scalar_subtrie = mode.includes_scalar().then(|| subtrie.clone());
+    if let Some(subtrie) = scalar_subtrie.as_mut() {
+        subtrie.buffers.cursor.reset(&subtrie.arena, subtrie.root, subtrie.path);
+    }
+    let mut interleaved_subtrie = mode.includes_interleaved().then(|| subtrie.clone());
 
-    subtrie.required_proofs.clear();
-    let started = Instant::now();
-    subtrie.update_touched_leaves_interleaved(&updates, 0..updates.len());
-    let interleaved_elapsed = started.elapsed();
-    let interleaved_proofs = black_box(subtrie.required_proofs.len());
+    pause_before_timed_phase("touched_update_bench", mode);
 
-    assert_eq!(scalar_proofs, interleaved_proofs);
+    let scalar = scalar_subtrie.as_mut().map(|subtrie| {
+        let started = Instant::now();
+        subtrie.update_touched_leaves_scalar(&updates, 0..updates.len());
+        subtrie.buffers.cursor.drain(&mut subtrie.arena);
+        let elapsed = started.elapsed();
+        (black_box(subtrie.required_proofs.len()), elapsed.as_nanos() as f64 / update_count)
+    });
 
-    let updates = updates.len() as f64;
-    let scalar_ns = scalar_elapsed.as_nanos() as f64 / updates;
-    let interleaved_ns = interleaved_elapsed.as_nanos() as f64 / updates;
-    eprintln!(
-        "touched_update_bench scalar_ns_per_update={scalar_ns:.1} \
-         interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x proofs={}",
-        scalar_ns / interleaved_ns,
-        interleaved_proofs
-    );
+    let interleaved = interleaved_subtrie.as_mut().map(|subtrie| {
+        let started = Instant::now();
+        subtrie.update_touched_leaves_interleaved(&updates, 0..updates.len());
+        let elapsed = started.elapsed();
+        (black_box(subtrie.required_proofs.len()), elapsed.as_nanos() as f64 / update_count)
+    });
+
+    match (scalar, interleaved) {
+        (Some((scalar_proofs, scalar_ns)), Some((interleaved_proofs, interleaved_ns))) => {
+            assert_eq!(scalar_proofs, interleaved_proofs);
+            eprintln!(
+                "touched_update_bench scalar_ns_per_update={scalar_ns:.1} \
+                 interleaved_ns_per_update={interleaved_ns:.1} speedup={:.2}x proofs={}",
+                scalar_ns / interleaved_ns,
+                interleaved_proofs
+            );
+        }
+        (Some((proofs, scalar_ns)), None) => {
+            eprintln!("touched_update_bench scalar_ns_per_update={scalar_ns:.1} proofs={proofs}");
+        }
+        (None, Some((proofs, interleaved_ns))) => {
+            eprintln!(
+                "touched_update_bench interleaved_ns_per_update={interleaved_ns:.1} proofs={proofs}"
+            );
+        }
+        (None, None) => unreachable!(),
+    }
 }
 
 #[test]
 #[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
 fn bench_batched_leaf_value_lookup() {
     let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let mode = bench_run_mode();
     let num_paths = bench_items_for_target(1 << 16, depth + 1);
     let (trie, paths) = build_synthetic_value_trie(num_paths, depth);
 
@@ -721,25 +866,42 @@ fn bench_batched_leaf_value_lookup() {
         arena_memory_size as f64 / (1024.0 * 1024.0)
     );
 
-    let started = Instant::now();
-    let scalar_found =
-        paths.iter().filter(|path| black_box(trie.get_leaf_value(path).is_some())).count();
-    let scalar_elapsed = started.elapsed();
-
-    let started = Instant::now();
-    let values = trie.get_leaf_values(&paths);
-    let batched_elapsed = started.elapsed();
-    let batched_found = black_box(values.iter().filter(|value| value.is_some()).count());
-
-    assert_eq!(scalar_found, batched_found);
-    assert_eq!(scalar_found, paths.len());
-
     let lookups = paths.len() as f64;
-    let scalar_ns = scalar_elapsed.as_nanos() as f64 / lookups;
-    let batched_ns = batched_elapsed.as_nanos() as f64 / lookups;
-    eprintln!(
-        "leaf_value_lookup_bench scalar_ns_per_lookup={scalar_ns:.1} \
-         batched_ns_per_lookup={batched_ns:.1} speedup={:.2}x",
-        scalar_ns / batched_ns
-    );
+    pause_before_timed_phase("leaf_value_lookup_bench", mode);
+
+    let scalar = mode.includes_scalar().then(|| {
+        let started = Instant::now();
+        let found =
+            paths.iter().filter(|path| black_box(trie.get_leaf_value(path).is_some())).count();
+        let elapsed = started.elapsed();
+        assert_eq!(found, paths.len());
+        (found, elapsed.as_nanos() as f64 / lookups)
+    });
+
+    let interleaved = mode.includes_interleaved().then(|| {
+        let started = Instant::now();
+        let values = trie.get_leaf_values(&paths);
+        let elapsed = started.elapsed();
+        let found = black_box(values.iter().filter(|value| value.is_some()).count());
+        assert_eq!(found, paths.len());
+        (found, elapsed.as_nanos() as f64 / lookups)
+    });
+
+    match (scalar, interleaved) {
+        (Some((scalar_found, scalar_ns)), Some((batched_found, batched_ns))) => {
+            assert_eq!(scalar_found, batched_found);
+            eprintln!(
+                "leaf_value_lookup_bench scalar_ns_per_lookup={scalar_ns:.1} \
+                 batched_ns_per_lookup={batched_ns:.1} speedup={:.2}x",
+                scalar_ns / batched_ns
+            );
+        }
+        (Some((_, scalar_ns)), None) => {
+            eprintln!("leaf_value_lookup_bench scalar_ns_per_lookup={scalar_ns:.1}");
+        }
+        (None, Some((_, batched_ns))) => {
+            eprintln!("leaf_value_lookup_bench batched_ns_per_lookup={batched_ns:.1}");
+        }
+        (None, None) => unreachable!(),
+    }
 }
