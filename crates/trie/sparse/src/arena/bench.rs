@@ -6,7 +6,7 @@ use crate::{LeafUpdate, SparseTrie};
 use alloy_primitives::B256;
 use alloy_trie::TrieMask;
 use rand::{seq::SliceRandom, SeedableRng};
-use reth_trie_common::{BranchNodeMasks, Nibbles, RlpNode};
+use reth_trie_common::{BranchNodeMasks, LeafNode, Nibbles, ProofTrieNodeV2, RlpNode, TrieNodeV2};
 use smallvec::SmallVec;
 use std::{env, hint::black_box, time::Instant};
 
@@ -255,6 +255,42 @@ fn build_synthetic_touched_subtrie(
     (subtrie, updates)
 }
 
+fn build_synthetic_reveal_subtrie(
+    num_paths: usize,
+    depth: usize,
+) -> (Box<ArenaSparseSubtrie>, Vec<ProofTrieNodeV2>) {
+    assert!(depth > 0, "depth must be non-zero");
+
+    let mut paths = Vec::with_capacity(num_paths);
+    for chain in 0..num_paths {
+        let mut path = Nibbles::default();
+        for level in 0..depth {
+            path.push_unchecked(bench_nibble(chain, level));
+        }
+        paths.push(path);
+    }
+    paths.sort_unstable();
+    paths.dedup();
+
+    let leaf = LeafNode::new(Nibbles::default(), Vec::new());
+    let leaf_rlp = RlpNode::from_raw_rlp(&alloy_rlp::encode(leaf.clone())).unwrap();
+
+    let mut arena = NodeArena::with_capacity(paths.len().saturating_mul(depth));
+    let root = build_synthetic_layered_root(&mut arena, &paths, depth, |_| {
+        ArenaSparseNodeBranchChild::Blinded(leaf_rlp.clone())
+    });
+
+    let nodes = paths
+        .into_iter()
+        .map(|path| ProofTrieNodeV2 { path, node: TrieNodeV2::Leaf(leaf.clone()), masks: None })
+        .collect::<Vec<_>>();
+
+    let mut subtrie = ArenaSparseSubtrie::new(false);
+    subtrie.arena = arena;
+    subtrie.root = root;
+    (subtrie, nodes)
+}
+
 fn build_synthetic_value_trie(
     num_paths: usize,
     depth: usize,
@@ -397,6 +433,47 @@ fn bench_interleaved_arena_lookup() {
         "arena_lookup_bench scalar_ns_per_lookup={scalar_ns:.1} \
          interleaved_ns_per_lookup={interleaved_ns:.1} speedup={:.2}x",
         scalar_ns / interleaved_ns
+    );
+}
+
+#[test]
+#[ignore = "manual perf benchmark; set RETH_ARENA_AMAC_BENCH_RSS_GIB=4 for a large run"]
+fn bench_reveal_subtrie() {
+    let depth = env_usize("RETH_ARENA_AMAC_BENCH_DEPTH", 32);
+    let num_paths = bench_items_for_target(1 << 16, depth);
+
+    let (subtrie, nodes) = build_synthetic_reveal_subtrie(num_paths, depth);
+    eprintln!(
+        "reveal_subtrie_bench nodes={} depth={} arena_memory_mib={:.1}",
+        nodes.len(),
+        depth,
+        subtrie.arena.memory_size() as f64 / (1024.0 * 1024.0)
+    );
+
+    let mut scalar_subtrie = subtrie.clone();
+    let mut scalar_nodes = nodes.clone();
+    let started = Instant::now();
+    scalar_subtrie.reveal_nodes_scalar(&mut scalar_nodes);
+    let scalar_elapsed = started.elapsed();
+    let scalar_leaves = black_box(scalar_subtrie.num_leaves);
+
+    let mut interleaved_subtrie = subtrie;
+    let mut interleaved_nodes = nodes;
+    let started = Instant::now();
+    interleaved_subtrie.reveal_nodes_interleaved(&mut interleaved_nodes);
+    let interleaved_elapsed = started.elapsed();
+    let interleaved_leaves = black_box(interleaved_subtrie.num_leaves);
+
+    assert_eq!(scalar_leaves, interleaved_leaves);
+
+    let nodes = scalar_leaves as f64;
+    let scalar_ns = scalar_elapsed.as_nanos() as f64 / nodes;
+    let interleaved_ns = interleaved_elapsed.as_nanos() as f64 / nodes;
+    eprintln!(
+        "reveal_subtrie_bench scalar_ns_per_node={scalar_ns:.1} \
+         interleaved_ns_per_node={interleaved_ns:.1} speedup={:.2}x leaves={}",
+        scalar_ns / interleaved_ns,
+        interleaved_leaves
     );
 }
 

@@ -42,6 +42,10 @@ const UPPER_TRIE_MAX_DEPTH: usize = 2;
 const INTERLEAVED_TOUCHED_SEEK_THRESHOLD: usize = 64;
 /// Number of in-flight read-only touched seeks.
 const INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE: usize = 8;
+/// Minimum proof nodes in a lower subtrie before using interleaved reveal seeks.
+const INTERLEAVED_REVEAL_SEEK_THRESHOLD: usize = 64;
+/// Number of in-flight read-only reveal seeks.
+const INTERLEAVED_REVEAL_SEEK_GROUP_SIZE: usize = 16;
 /// Number of in-flight read-only leaf value lookups.
 const INTERLEAVED_LEAF_VALUE_LOOKUP_GROUP_SIZE: usize = 8;
 
@@ -517,6 +521,19 @@ impl ArenaSparseSubtrie {
             "subtrie root must not be EmptyRoot in reveal_nodes"
         );
 
+        if nodes.len() >= INTERLEAVED_REVEAL_SEEK_THRESHOLD {
+            self.reveal_nodes_interleaved(nodes);
+        } else {
+            self.reveal_nodes_scalar(nodes);
+        }
+
+        #[cfg(debug_assertions)]
+        self.debug_assert_counters();
+
+        Ok(())
+    }
+
+    fn reveal_nodes_scalar(&mut self, nodes: &mut [ProofTrieNodeV2]) {
         self.buffers.cursor.reset(&self.arena, self.root, self.path);
 
         for node in nodes.iter_mut() {
@@ -535,11 +552,87 @@ impl ArenaSparseSubtrie {
 
         // Drain remaining cursor entries, propagating dirty state.
         self.buffers.cursor.drain(&mut self.arena);
+    }
 
-        #[cfg(debug_assertions)]
-        self.debug_assert_counters();
+    fn reveal_nodes_interleaved(&mut self, nodes: &mut [ProofTrieNodeV2]) {
+        let mut next = 0usize;
+        let mut active = 0usize;
+        let mut slots = Vec::with_capacity(INTERLEAVED_REVEAL_SEEK_GROUP_SIZE);
+        let mut targets = Vec::with_capacity(nodes.len());
 
-        Ok(())
+        for _ in 0..INTERLEAVED_REVEAL_SEEK_GROUP_SIZE {
+            let slot = nodes.get(next).map(|node| {
+                let task = RevealSeekTask::new(next, node.path, self.root, self.path.len());
+                next += 1;
+                task
+            });
+            if slot.is_some() {
+                active += 1;
+            }
+            slots.push(slot);
+        }
+
+        while active > 0 {
+            for slot in &mut slots {
+                let Some(task) = slot.as_mut() else { continue };
+                match task.step(&self.arena) {
+                    RevealSeekResult::Pending => continue,
+                    RevealSeekResult::Done(target) => {
+                        if let Some(target) = target {
+                            targets.push(target);
+                        }
+                    }
+                }
+
+                if let Some(node) = nodes.get(next) {
+                    *slot = Some(RevealSeekTask::new(next, node.path, self.root, self.path.len()));
+                    next += 1;
+                } else {
+                    *slot = None;
+                    active -= 1;
+                }
+            }
+        }
+
+        self.arena.reserve(targets.len());
+        let mut revealed = vec![false; nodes.len()];
+        for target in targets {
+            if let Some(child_idx) = ArenaParallelSparseTrie::reveal_node_at_child(
+                &mut self.arena,
+                &mut nodes[target.target_idx],
+                target.parent_idx,
+                target.child_idx,
+            ) {
+                if matches!(self.arena[child_idx], ArenaSparseNode::Leaf { .. }) {
+                    self.num_leaves += 1;
+                }
+                revealed[target.target_idx] = true;
+            }
+        }
+
+        if revealed.iter().all(|revealed| *revealed) {
+            return;
+        }
+
+        self.buffers.cursor.reset(&self.arena, self.root, self.path);
+        for (idx, node) in nodes.iter_mut().enumerate() {
+            if revealed[idx] {
+                continue;
+            }
+
+            let find_result = self.buffers.cursor.seek(&mut self.arena, &node.path);
+            if ArenaParallelSparseTrie::reveal_node(
+                &mut self.arena,
+                &self.buffers.cursor,
+                node,
+                find_result,
+            )
+            .is_some_and(|child_idx| matches!(self.arena[child_idx], ArenaSparseNode::Leaf { .. }))
+            {
+                self.num_leaves += 1;
+            }
+        }
+        self.buffers.cursor.drain(&mut self.arena);
     }
 
     /// Computes and caches `RlpNode` for all dirty nodes via iterative post-order DFS.
@@ -710,11 +803,106 @@ enum TouchedSeekResult {
     Proof((usize, ArenaRequiredProof)),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RevealSeekResult {
+    Pending,
+    Done(Option<RevealSeekTarget>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RevealSeekTarget {
+    target_idx: usize,
+    parent_idx: Index,
+    child_idx: BranchChildIdx,
+}
+
 /// Phase for one interleaved read-only trie seek.
 #[derive(Debug, Clone, Copy)]
 enum InterleavedSeekPhase {
     LoadCurrent,
     UsePrefetched { child: Index, path_offset: usize },
+}
+
+/// A read-only reveal seek that finds direct blinded children before mutation.
+#[derive(Debug, Clone, Copy)]
+struct RevealSeekTask {
+    target_idx: usize,
+    full_path: Nibbles,
+    current: Index,
+    path_offset: usize,
+    phase: InterleavedSeekPhase,
+}
+
+impl RevealSeekTask {
+    const fn new(
+        target_idx: usize,
+        full_path: Nibbles,
+        current: Index,
+        path_offset: usize,
+    ) -> Self {
+        Self {
+            target_idx,
+            full_path,
+            current,
+            path_offset,
+            phase: InterleavedSeekPhase::LoadCurrent,
+        }
+    }
+
+    fn step(&mut self, arena: &NodeArena) -> RevealSeekResult {
+        loop {
+            match self.phase {
+                InterleavedSeekPhase::LoadCurrent => match &arena[self.current] {
+                    ArenaSparseNode::EmptyRoot |
+                    ArenaSparseNode::Leaf { .. } |
+                    ArenaSparseNode::Subtrie(_) |
+                    ArenaSparseNode::TakenSubtrie => return RevealSeekResult::Done(None),
+                    ArenaSparseNode::Branch(branch) => {
+                        let logical_end = self.path_offset + branch.short_key.len();
+                        if self.full_path.len() <= logical_end ||
+                            self.full_path.slice(self.path_offset..logical_end) !=
+                                branch.short_key
+                        {
+                            return RevealSeekResult::Done(None);
+                        }
+
+                        let child_nibble = self.full_path.get_unchecked(logical_end);
+                        let Some(child_idx) = BranchChildIdx::new(branch.state_mask, child_nibble)
+                        else {
+                            return RevealSeekResult::Done(None);
+                        };
+
+                        match &branch.children[child_idx] {
+                            ArenaSparseNodeBranchChild::Blinded(_) => {
+                                let target = (self.full_path.len() == logical_end + 1).then_some(
+                                    RevealSeekTarget {
+                                        target_idx: self.target_idx,
+                                        parent_idx: self.current,
+                                        child_idx,
+                                    },
+                                );
+                                return RevealSeekResult::Done(target);
+                            }
+                            ArenaSparseNodeBranchChild::Revealed(child) => {
+                                let child = *child;
+                                arena.prefetch(child);
+                                self.phase = InterleavedSeekPhase::UsePrefetched {
+                                    child,
+                                    path_offset: logical_end + 1,
+                                };
+                                return RevealSeekResult::Pending;
+                            }
+                        }
+                    }
+                },
+                InterleavedSeekPhase::UsePrefetched { child, path_offset } => {
+                    self.current = child;
+                    self.path_offset = path_offset;
+                    self.phase = InterleavedSeekPhase::LoadCurrent;
+                }
+            }
+        }
+    }
 }
 
 /// A read-only sparse trie seek that can yield after issuing a child prefetch.
@@ -2470,6 +2658,38 @@ impl ArenaParallelSparseTrie {
         Some(child_idx)
     }
 
+    fn reveal_node_at_child(
+        arena: &mut NodeArena,
+        node: &mut ProofTrieNodeV2,
+        parent_idx: Index,
+        dense_child_idx: BranchChildIdx,
+    ) -> Option<Index> {
+        let head_branch = arena[parent_idx].branch_ref();
+        let cached_rlp = match &head_branch.children[dense_child_idx] {
+            ArenaSparseNodeBranchChild::Blinded(rlp) => rlp.clone(),
+            ArenaSparseNodeBranchChild::Revealed(_) => return None,
+        };
+
+        trace!(
+            target: TRACE_TARGET,
+            path = ?node.path,
+            rlp_node = ?cached_rlp,
+            "Revealing node",
+        );
+
+        let proof_node = mem::replace(node, ProofTrieNodeV2::empty());
+        let mut arena_node = ArenaSparseNode::from_proof_node(proof_node);
+
+        let state = arena_node.state_mut();
+        *state = ArenaSparseNodeState::Cached { rlp_node: cached_rlp };
+
+        let child_idx = arena.insert(arena_node);
+        arena[parent_idx].branch_mut().children[dense_child_idx] =
+            ArenaSparseNodeBranchChild::Revealed(child_idx);
+
+        Some(child_idx)
+    }
+
     #[cfg(debug_assertions)]
     fn collect_reachable_nodes(arena: &NodeArena, idx: Index, reachable: &mut HashSet<Index>) {
         if !reachable.insert(idx) {
@@ -3624,6 +3844,116 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(batched, scalar);
+    }
+
+    #[test]
+    fn test_reveal_nodes_interleaved_matches_scalar_subtrie() {
+        use super::{
+            ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeBranchChild,
+            ArenaSparseNodeState, ArenaSparseSubtrie, NodeArena,
+        };
+        use alloy_trie::TrieMask;
+        use reth_trie_common::{BranchNodeMasks, LeafNode, ProofTrieNodeV2, RlpNode, TrieNodeV2};
+        use smallvec::SmallVec;
+
+        let depth = 3;
+        let paths = (0..128)
+            .map(|idx| {
+                Nibbles::from_nibbles([
+                    ((idx >> 8) & 0x0f) as u8,
+                    ((idx >> 4) & 0x0f) as u8,
+                    (idx & 0x0f) as u8,
+                ])
+            })
+            .collect::<Vec<_>>();
+
+        let leaf = LeafNode::new(Nibbles::default(), vec![0x42]);
+        let leaf_rlp = RlpNode::from_raw_rlp(&alloy_rlp::encode(leaf.clone())).unwrap();
+
+        let mut arena = NodeArena::with_capacity(paths.len() * depth);
+        let mut current = paths
+            .iter()
+            .map(|path| (*path, ArenaSparseNodeBranchChild::Blinded(leaf_rlp.clone())))
+            .collect::<Vec<_>>();
+
+        for level in (0..depth).rev() {
+            let mut next = Vec::new();
+            let mut start = 0;
+            while start < current.len() {
+                let parent_prefix = current[start].0.slice(..level);
+                let mut end = start + 1;
+                while end < current.len() && current[end].0.starts_with(&parent_prefix) {
+                    end += 1;
+                }
+
+                let mut children = SmallVec::new();
+                let mut state_mask = TrieMask::default();
+                for (path, child) in &current[start..end] {
+                    let child_nibble = path.get_unchecked(level);
+                    state_mask.set_bit(child_nibble);
+                    children.push(child.clone());
+                }
+
+                let branch = ArenaSparseNodeBranch {
+                    state: ArenaSparseNodeState::Revealed,
+                    children,
+                    state_mask,
+                    short_key: Nibbles::default(),
+                    branch_masks: BranchNodeMasks::default(),
+                };
+                next.push((
+                    parent_prefix,
+                    ArenaSparseNodeBranchChild::Revealed(
+                        arena.insert(ArenaSparseNode::Branch(branch)),
+                    ),
+                ));
+                start = end;
+            }
+            current = next;
+        }
+
+        let (_, ArenaSparseNodeBranchChild::Revealed(root)) = current.pop().unwrap() else {
+            unreachable!()
+        };
+
+        let mut subtrie = ArenaSparseSubtrie::new(false);
+        subtrie.arena = arena;
+        subtrie.root = root;
+
+        let nodes = paths
+            .iter()
+            .map(|path| ProofTrieNodeV2 {
+                path: *path,
+                node: TrieNodeV2::Leaf(leaf.clone()),
+                masks: None,
+            })
+            .collect::<Vec<_>>();
+
+        let mut scalar_subtrie = subtrie.clone();
+        let mut scalar_nodes = nodes.clone();
+        scalar_subtrie.reveal_nodes_scalar(&mut scalar_nodes);
+
+        let mut interleaved_subtrie = subtrie;
+        let mut interleaved_nodes = nodes;
+        interleaved_subtrie.reveal_nodes_interleaved(&mut interleaved_nodes);
+
+        assert_eq!(scalar_subtrie.num_leaves, interleaved_subtrie.num_leaves);
+        for path in paths {
+            assert_eq!(
+                ArenaParallelSparseTrie::get_leaf_value_in_arena(
+                    &scalar_subtrie.arena,
+                    scalar_subtrie.root,
+                    &path,
+                    scalar_subtrie.path.len(),
+                ),
+                ArenaParallelSparseTrie::get_leaf_value_in_arena(
+                    &interleaved_subtrie.arena,
+                    interleaved_subtrie.root,
+                    &path,
+                    interleaved_subtrie.path.len(),
+                ),
+            );
+        }
     }
 
     proptest! {
