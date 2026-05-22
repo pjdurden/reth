@@ -4505,6 +4505,107 @@ mod tests {
     }
 
     #[test]
+    fn test_update_touched_leaves_interleaved_matches_scalar_subtrie() {
+        use super::{
+            ArenaRequiredProof, ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeBranchChild,
+            ArenaSparseNodeState, ArenaSparseSubtrie, NodeArena,
+        };
+        use alloy_trie::TrieMask;
+        use reth_trie_common::{BranchNodeMasks, RlpNode};
+        use smallvec::SmallVec;
+
+        let depth = 3;
+        let paths = (0..128)
+            .map(|idx| {
+                Nibbles::from_nibbles([
+                    ((idx >> 8) & 0x0f) as u8,
+                    ((idx >> 4) & 0x0f) as u8,
+                    (idx & 0x0f) as u8,
+                ])
+            })
+            .collect::<Vec<_>>();
+
+        let blinded = RlpNode::word_rlp(&B256::ZERO);
+        let mut arena = NodeArena::with_capacity(paths.len() * depth);
+        let mut current = paths
+            .iter()
+            .map(|path| (*path, ArenaSparseNodeBranchChild::Blinded(blinded.clone())))
+            .collect::<Vec<_>>();
+
+        for level in (0..depth).rev() {
+            let mut next = Vec::new();
+            let mut start = 0;
+            while start < current.len() {
+                let parent_prefix = current[start].0.slice(..level);
+                let mut end = start + 1;
+                while end < current.len() && current[end].0.starts_with(&parent_prefix) {
+                    end += 1;
+                }
+
+                let mut children = SmallVec::new();
+                let mut state_mask = TrieMask::default();
+                for (path, child) in &current[start..end] {
+                    let child_nibble = path.get_unchecked(level);
+                    state_mask.set_bit(child_nibble);
+                    children.push(child.clone());
+                }
+
+                let branch = ArenaSparseNodeBranch {
+                    state: ArenaSparseNodeState::Revealed,
+                    children,
+                    state_mask,
+                    short_key: Nibbles::default(),
+                    branch_masks: BranchNodeMasks::default(),
+                };
+                next.push((
+                    parent_prefix,
+                    ArenaSparseNodeBranchChild::Revealed(
+                        arena.insert(ArenaSparseNode::Branch(branch)),
+                    ),
+                ));
+                start = end;
+            }
+            current = next;
+        }
+
+        let (_, ArenaSparseNodeBranchChild::Revealed(root)) = current.pop().unwrap() else {
+            unreachable!()
+        };
+
+        let mut subtrie = ArenaSparseSubtrie::new(false);
+        subtrie.arena = arena;
+        subtrie.root = root;
+
+        let updates = paths
+            .into_iter()
+            .map(|path| {
+                (ArenaParallelSparseTrie::nibbles_to_padded_b256(&path), path, LeafUpdate::Touched)
+            })
+            .collect::<Vec<_>>();
+
+        let proof_key =
+            |(idx, proof): &(usize, ArenaRequiredProof)| (*idx, proof.key, proof.min_len);
+
+        let mut scalar_subtrie = subtrie.clone();
+        scalar_subtrie.buffers.cursor.reset(
+            &scalar_subtrie.arena,
+            scalar_subtrie.root,
+            scalar_subtrie.path,
+        );
+        scalar_subtrie.update_touched_leaves_scalar(&updates, 0..updates.len());
+        scalar_subtrie.buffers.cursor.drain(&mut scalar_subtrie.arena);
+
+        let mut interleaved_subtrie = subtrie;
+        interleaved_subtrie.update_touched_leaves_interleaved(&updates, 0..updates.len());
+
+        let scalar_proofs =
+            scalar_subtrie.required_proofs.iter().map(proof_key).collect::<Vec<_>>();
+        let interleaved_proofs =
+            interleaved_subtrie.required_proofs.iter().map(proof_key).collect::<Vec<_>>();
+        assert_eq!(scalar_proofs, interleaved_proofs);
+    }
+
+    #[test]
     fn test_update_changed_leaves_interleaved_existing_leaves() {
         let keys = (0..128)
             .map(|idx| {
