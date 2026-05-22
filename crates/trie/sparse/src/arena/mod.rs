@@ -41,7 +41,7 @@ const UPPER_TRIE_MAX_DEPTH: usize = 2;
 /// Minimum contiguous touched updates in a lower subtrie before using interleaved read-only seeks.
 const INTERLEAVED_TOUCHED_SEEK_THRESHOLD: usize = 64;
 /// Number of in-flight read-only touched seeks.
-const INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE: usize = 16;
+const INTERLEAVED_TOUCHED_SEEK_GROUP_SIZE: usize = 8;
 
 /// Finds the sub-range of `sorted_keys[start..]` whose entries start with `prefix`.
 ///
