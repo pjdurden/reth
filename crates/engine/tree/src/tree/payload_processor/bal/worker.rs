@@ -45,10 +45,12 @@ pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
 {
     scope.spawn(move |_| {
         let worker_result = (|| -> Result<(), BalExecutionError> {
-            let mut worker_state = State::builder()
-                .with_database(make_db()?)
-                .with_bal(received_bal_revm)
-                .with_bundle_update()
+            let mut worker_state = evm_config
+                .configure_bal_worker_state(
+                    State::builder().with_database(make_db()?),
+                    received_bal_revm,
+                    &evm_env,
+                )
                 .build();
             let evm = evm_config.evm_with_env(&mut worker_state, evm_env);
             let mut executor = evm_config.create_executor_with_state(evm, ctx.clone());

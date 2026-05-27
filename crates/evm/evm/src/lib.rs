@@ -18,7 +18,7 @@
 extern crate alloc;
 
 use crate::execute::{BasicBlockBuilder, Executor};
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use alloy_eips::eip4895::Withdrawals;
 use alloy_evm::{
     block::{BlockExecutorFactory, BlockExecutorFor},
@@ -31,7 +31,11 @@ use reth_execution_errors::BlockExecutionError;
 use reth_primitives_traits::{
     BlockTy, HeaderTy, NodePrimitives, ReceiptTy, SealedBlock, SealedHeader, TxTy,
 };
-use revm::{database::State, primitives::hardfork::SpecId};
+use revm::{
+    database::{State, StateBuilder},
+    primitives::hardfork::SpecId,
+    state::bal::Bal as RevmBal,
+};
 
 pub mod either;
 /// EVM environment configuration.
@@ -262,6 +266,19 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
     /// Provides a reference to [`EvmFactory`] implementation.
     fn evm_factory(&self) -> &EvmFactoryFor<Self> {
         self.block_executor_factory().evm_factory()
+    }
+
+    /// Applies chain-specific configuration for BAL worker state.
+    fn configure_bal_worker_state<DB>(
+        &self,
+        builder: StateBuilder<DB>,
+        bal: Arc<RevmBal>,
+        _evm_env: &EvmEnvFor<Self>,
+    ) -> StateBuilder<DB>
+    where
+        DB: Database,
+    {
+        builder.with_bal(bal).with_bundle_update()
     }
 
     /// Returns a new EVM with the given database configured with the given environment settings,
