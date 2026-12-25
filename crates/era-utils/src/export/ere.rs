@@ -36,13 +36,18 @@ impl EraBlockWriter for Ere {
         R: Receipt,
     {
         // Total difficulty and the accumulator are pre-merge only: post-merge blocks have zero
-        // difficulty and the accumulator is frozen at the merge. Difficulty drops to zero
-        // monotonically, so the first block decides whether the file carries them at all.
-        let pre_merge = !blocks[0].header.is_zero_difficulty();
-        // Post-merge blocks are not part of any epoch accumulator, so a merge-spanning file builds
-        // its accumulator from the pre-merge prefix only, while total difficulty is kept for every
-        // block.
+        // difficulty and the accumulator is frozen at the merge.
+        //
+        // Difficulty drops to zero monotonically. Post-merge blocks are not part of any epoch
+        // accumulator, so a merge-spanning file builds its accumulator from the pre-merge prefix
+        // only, while total difficulty is kept for every block.
         let pre_merge_count = blocks.partition_point(|b| !b.header.is_zero_difficulty());
+        // Networks that start with proof of stake, such as Hoodi, have no pre-merge history even
+        // if their genesis block has a non-zero difficulty. A file holding only the genesis block
+        // cannot be told apart from a proof-of-work one and counts as pre-merge.
+        let pos_from_genesis =
+            blocks[0].header.number() == 0 && pre_merge_count == 1 && blocks.len() > 1;
+        let pre_merge = pre_merge_count > 0 && !pos_from_genesis;
 
         let tuples = blocks
             .iter()
@@ -244,6 +249,18 @@ mod tests {
     #[test]
     fn post_merge_file_omits_total_difficulty_and_accumulator() {
         let file = write_and_read(&export_blocks(3, U256::ZERO));
+
+        assert!(file.group.accumulator.is_none());
+        assert_eq!(file.group.index.component_count(), 3);
+        assert!(file.group.blocks.iter().all(|b| b.total_difficulty.is_none()));
+    }
+
+    #[test]
+    fn proof_of_stake_genesis_file_omits_total_difficulty_and_accumulator() {
+        // Like Hoodi: the genesis block has difficulty 1 and every later block is post-merge.
+        let blocks: Vec<_> =
+            (0..4).map(|n| export_block(n, if n == 0 { U256::ONE } else { U256::ZERO })).collect();
+        let file = write_and_read(&blocks);
 
         assert!(file.group.accumulator.is_none());
         assert_eq!(file.group.index.component_count(), 3);
